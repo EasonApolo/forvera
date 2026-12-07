@@ -122,10 +122,12 @@ const onBackdropClick = () => {
 }
 
 const onOriginalLoad = () => {
-  if (imageStore.originalUrl) {
-    imageStore.markOriginalLoaded(imageStore.originalUrl)
+  if (imageStore.isFinal) {
+    if (imageStore.originalUrl) {
+      imageStore.markOriginalLoaded(imageStore.originalUrl)
+    }
+    imageStore.thumbUrl = ''
   }
-  imageStore.thumbUrl = ''
   updateLayout()
 }
 
@@ -307,6 +309,13 @@ watch(
       <div class="viewer-bg" @click.stop="onBackdropClick"></div>
       <div class="top-right" @click.stop>
         <div
+          v-if="imageStore.downloading && imageStore.badgeMode === 'progress' && imageStore.speedText"
+          class="viewer-speed"
+          aria-live="polite"
+        >
+          {{ imageStore.speedText }}
+        </div>
+        <div
           v-if="imageStore.badgeMode"
           class="viewer-badge"
           :class="{
@@ -411,6 +420,21 @@ watch(
   gap: 0.5rem;
 }
 
+.viewer-speed {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--card-bg);
+  color: var(--text-color);
+  opacity: 0.78;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .viewer-badge {
   width: 34px;
   height: 34px;
@@ -446,7 +470,22 @@ watch(
 }
 
 @media (max-width: 768px) {
-  .viewer-badge {
+  .viewer-speed {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--card-bg);
+  color: var(--text-color);
+  opacity: 0.78;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.viewer-badge {
     width: 36px;
     height: 36px;
   }

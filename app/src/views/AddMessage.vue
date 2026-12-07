@@ -214,6 +214,7 @@ const loading = ref({ send: false })
           class="input text-input"
           v-model="messageInput.content"
           :rows="10"
+          autofocus
         />
         <DraggableGallery
           v-if="isEditing && editPreviewImages.length"
@@ -288,6 +289,7 @@ const loading = ref({ send: false })
             class="input text-input"
             v-model="messageInput.content"
             :rows="10"
+            autofocus
           />
           <DraggableGallery
             v-if="isEditing && editPreviewImages.length"

@@ -217,11 +217,31 @@ const forgetWordGroups = computed(() => {
 
 const allWordsListRef = ref<HTMLElement | null>(null)
 const existingLetters = computed(() => new Set(allWordGroups.value.map((g) => g.letter)))
+const letterCounts = computed(() => {
+  const map = new Map<string, number>()
+  for (const g of allWordGroups.value) {
+    map.set(g.letter, g.words.length)
+  }
+  return map
+})
+const maxLetterCount = computed(() => Math.max(1, ...Array.from(letterCounts.value.values())))
 const alphabetLetters = computed(() => {
   const base = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
   if (existingLetters.value.has('#')) base.push('#')
   return base
 })
+
+const getAlphabetLetterStyle = (letter: string) => {
+  const count = letterCounts.value.get(letter) || 0
+  if (!count) return { fontSize: '9px' }
+  const ratio = count / maxLetterCount.value
+  const size = 10 + ratio * 4
+  const weight = ratio >= 0.5 ? 700 : 500
+  return {
+    fontSize: `${size.toFixed(1)}px`,
+    fontWeight: weight,
+  }
+}
 
 const jumpToLetter = (letter: string) => {
   const listEl = allWordsListRef.value
@@ -411,6 +431,7 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     }
     if (epoch !== lookupEpoch) return
     showSearchPanel.value = false
+    searchWord.value = ''
     const response = await fetch(new URL('/api/dictionary/analyze', ip), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -507,6 +528,7 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     ])
     if (epoch !== lookupEpoch) return
     showSearchPanel.value = false
+    searchWord.value = ''
     currentTab.value = 'list'
   } catch (err: any) {
     if (epoch !== lookupEpoch) return
@@ -873,6 +895,7 @@ onUnmounted(() => {
               :key="letter"
               class="alphabet-letter"
               :class="{ disabled: !existingLetters.has(letter) }"
+              :style="getAlphabetLetterStyle(letter)"
               @click="jumpToLetter(letter)"
             >
               {{ letter }}
@@ -997,7 +1020,7 @@ onUnmounted(() => {
       </div>
     </div>
     <div class="search-row">
-      <Input v-model="searchWord" small @enter="handleSearchEnter" />
+      <Input v-model="searchWord" small autofocus @enter="handleSearchEnter" />
       <Btn :disabled="!canSearch" :loading="loading" @click="analyze(searchWord)">查询</Btn>
     </div>
   </Modal>

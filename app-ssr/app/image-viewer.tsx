@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   BADGE_HOLD_MS,
+  formatDownloadStats,
   IMAGE_PRIORITY,
   loadOriginalImage,
   observeLazyImages,
@@ -18,6 +19,7 @@ type View = {
   thumbUrl: string
   width: number
   height: number
+  isFinal?: boolean
 }
 
 function pathOnly(url: string) {
@@ -65,6 +67,7 @@ export function PostImageViewer({ postId }: { postId: string }) {
   const [frame, setFrame] = useState({ width: 0, height: 0 })
   const [badgeMode, setBadgeMode] = useState<'progress' | 'cache' | null>(null)
   const [badgeVisible, setBadgeVisible] = useState(false)
+  const [downloading, setDownloading] = useState(false)
   const [progress, setProgress] = useState<ImageLoadProgress | null>(null)
   const loaded = useRef<Record<string, boolean>>({})
   const abortRef = useRef<AbortController | null>(null)
@@ -131,6 +134,7 @@ export function PostImageViewer({ postId }: { postId: string }) {
     abortRef.current = null
     setBadgeVisible(false)
     setBadgeMode(null)
+    setDownloading(false)
     setProgress(null)
     pointers.current.clear()
     setDragging(false)
@@ -180,13 +184,15 @@ export function PostImageViewer({ postId }: { postId: string }) {
       setFrame({ width: 0, height: 0 })
       setBadgeMode(loaded.current[original] ? 'cache' : 'progress')
       setBadgeVisible(true)
-      setProgress({ percent: loaded.current[original] ? 100 : 0, loaded: 0, total: 0 })
+      setDownloading(!loaded.current[original])
+      setProgress({ percent: loaded.current[original] ? 100 : 0, loaded: 0, total: 0, speed: 0 })
       setView({
         url: '',
         originalUrl: original,
         thumbUrl: loaded.current[original] ? '' : toThumb(original),
         width: size?.width || 0,
         height: size?.height || 0,
+        isFinal: false,
       })
 
       void loadOriginalImage(original, {
@@ -196,6 +202,10 @@ export function PostImageViewer({ postId }: { postId: string }) {
           if (controller.signal.aborted) return
           setProgress(next)
         },
+        onPartialUrl: partialUrl => {
+          if (controller.signal.aborted) return
+          setView(current => (current && current.originalUrl === original && !current.isFinal ? { ...current, url: partialUrl } : current))
+        },
       })
         .then(({ url: resolvedUrl, fromCache }) => {
           if (controller.signal.aborted) return
@@ -204,16 +214,18 @@ export function PostImageViewer({ postId }: { postId: string }) {
           if (image.getAttribute('src') !== resolvedUrl) {
             image.setAttribute('src', resolvedUrl)
           }
+          setDownloading(false)
           setBadgeMode(fromCache ? 'cache' : 'progress')
-          setProgress({ percent: 100, loaded: 1, total: 1 })
+          setProgress({ percent: 100, loaded: 1, total: 1, speed: 0 })
           setBadgeVisible(true)
           scheduleBadgeHide()
-          setView(current => (current && current.originalUrl === original ? { ...current, url: resolvedUrl } : current))
+          setView(current => (current && current.originalUrl === original ? { ...current, url: resolvedUrl, isFinal: true } : current))
         })
         .catch(err => {
           if (controller.signal.aborted || err?.name === 'AbortError') return
+          setDownloading(false)
           setBadgeVisible(false)
-          setView(current => (current && current.originalUrl === original ? { ...current, url: original } : current))
+          setView(current => (current && current.originalUrl === original ? { ...current, url: original, isFinal: true } : current))
         })
     }
     images.forEach(image => image.addEventListener('click', onClick))
@@ -373,6 +385,11 @@ export function PostImageViewer({ postId }: { postId: string }) {
     >
       <div className="viewer-bg" />
       <div className="viewer-top-right" onClick={event => event.stopPropagation()}>
+        {downloading && badgeMode === 'progress' ? (
+          <div className="viewer-speed" aria-live="polite">
+            {formatDownloadStats(progress)}
+          </div>
+        ) : null}
         {badgeMode ? (
           <div
             className={`viewer-circle viewer-badge${badgeVisible ? ' is-visible' : ''}${badgeMode === 'progress' && progress?.percent === null ? ' is-spin' : ''}`}
@@ -443,8 +460,10 @@ export function PostImageViewer({ postId }: { postId: string }) {
                 cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'default',
               }}
               onLoad={() => {
-                loaded.current[view.originalUrl] = true
-                setView(current => current && current.originalUrl === view.originalUrl ? { ...current, thumbUrl: '' } : current)
+                if (view.isFinal) {
+                  loaded.current[view.originalUrl] = true
+                  setView(current => current && current.originalUrl === view.originalUrl ? { ...current, thumbUrl: '' } : current)
+                }
                 updateLayout()
               }}
             />

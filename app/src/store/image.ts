@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { parseImageSizeFromUrl, toViewerUrls } from '@/components/imageViewer'
-import { BADGE_HOLD_MS, loadOriginalImage } from '../../../shared/imageCache'
+import { BADGE_HOLD_MS, formatDownloadStats, loadOriginalImage } from '../../../shared/imageCache'
 
 let activeAbortController: AbortController | null = null
 let hideBadgeTimer: number | null = null
@@ -20,6 +20,9 @@ export const useImageStore = defineStore('image', {
       thumbUrl: '',
       width: 0,
       height: 0,
+      isFinal: false,
+      downloading: false,
+      speedText: '',
       badgeMode: null as 'progress' | 'cache' | null,
       badgeVisible: false,
       progressPercent: 0 as number | null,
@@ -48,6 +51,9 @@ export const useImageStore = defineStore('image', {
       this.thumbUrl = alreadyLoaded ? '' : thumb
       this.width = size?.width || 0
       this.height = size?.height || 0
+      this.isFinal = false
+      this.downloading = !alreadyLoaded
+      this.speedText = ''
       this.badgeMode = alreadyLoaded ? 'cache' : 'progress'
       this.badgeVisible = true
       this.progressPercent = alreadyLoaded ? 100 : 0
@@ -57,11 +63,19 @@ export const useImageStore = defineStore('image', {
         onProgress: next => {
           if (controller.signal.aborted || this.originalUrl !== original) return
           this.progressPercent = next.percent
+          this.speedText = formatDownloadStats(next)
+        },
+        onPartialUrl: partialUrl => {
+          if (controller.signal.aborted || this.originalUrl !== original || this.isFinal) return
+          this.url = partialUrl
         },
       })
         .then(({ url: resolvedUrl, fromCache }) => {
           if (controller.signal.aborted || this.originalUrl !== original) return
           this.loadedOriginals[original] = true
+          this.isFinal = true
+          this.downloading = false
+          this.speedText = ''
           this.url = resolvedUrl
           this.badgeMode = fromCache ? 'cache' : 'progress'
           this.progressPercent = 100
@@ -76,6 +90,9 @@ export const useImageStore = defineStore('image', {
         })
         .catch(err => {
           if (controller.signal.aborted || err?.name === 'AbortError' || this.originalUrl !== original) return
+          this.isFinal = true
+          this.downloading = false
+          this.speedText = ''
           this.badgeVisible = false
           this.url = original
         })
@@ -89,6 +106,9 @@ export const useImageStore = defineStore('image', {
       this.thumbUrl = ''
       this.width = 0
       this.height = 0
+      this.isFinal = false
+      this.downloading = false
+      this.speedText = ''
       this.badgeMode = null
       this.badgeVisible = false
       this.progressPercent = 0

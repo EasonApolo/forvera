@@ -1,18 +1,32 @@
 <script setup lang="ts">
-withDefaults(
+import { nextTick, onMounted, ref } from 'vue'
+
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
+
+const props = withDefaults(
   defineProps<{
     modelValue?: string | number
     placeholder?: string
     rows?: number
     small?: boolean
+    autofocus?: boolean
   }>(),
   {
     modelValue: '',
     placeholder: '',
     rows: 3,
     small: false,
+    autofocus: false,
   }
 )
+
+onMounted(() => {
+  if (props.autofocus) {
+    nextTick(() => {
+      textareaRef.value?.focus({ preventScroll: true })
+    })
+  }
+})
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
@@ -25,6 +39,7 @@ const onInput = (event: Event) => {
 
 <template>
   <textarea
+    ref="textareaRef"
     v-bind="$attrs"
     class="textarea"
     :class="{ small: small }"

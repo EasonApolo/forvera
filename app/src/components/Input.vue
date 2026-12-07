@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import CircleBtn from './CircleBtn.vue';
 
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -12,6 +12,7 @@ const props = withDefaults(
     password?: boolean
     type?: string
     allowClear?: boolean
+    autofocus?: boolean
   }>(),
   {
     modelValue: '',
@@ -20,8 +21,17 @@ const props = withDefaults(
     password: false,
     type: 'text',
     allowClear: true,
+    autofocus: false,
   }
 )
+
+onMounted(() => {
+  if (props.autofocus) {
+    nextTick(() => {
+      inputRef.value?.focus({ preventScroll: true })
+    })
+  }
+})
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void

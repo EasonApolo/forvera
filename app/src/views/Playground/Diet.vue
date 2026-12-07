@@ -1078,22 +1078,6 @@ onMounted(async () => {
           </div>
 
           <template v-if="recordModal.stage === 1">
-            <div class="search-row">
-              <div class="search-input-wrap">
-                <Input v-model="recordModal.query" placeholder="输入食物名称" @enter="confirmFood" />
-                <CircleBtn
-                  v-if="recordModal.query"
-                  class="search-clear-btn"
-                  icon="close"
-                  :size="18"
-                  :font-size="11"
-                  aria-label="清除"
-                  @click="recordModal.query = ''"
-                />
-              </div>
-              <Btn class="search-confirm" type="primary" @click="confirmFood">下一步</Btn>
-            </div>
-
             <div class="chooser-list">
               <div v-for="food in searchFoods" :key="food._id" class="chooser-item" @click="applyFood(food)">
                 <div class="chooser-item-row">
@@ -1102,6 +1086,13 @@ onMounted(async () => {
                 </div>
               </div>
               <div v-if="!searchFoods.length" class="chooser-empty">暂无可选食物</div>
+            </div>
+
+            <div class="search-row">
+              <div class="search-input-wrap">
+                <Input v-model="recordModal.query" placeholder="输入食物名称" autofocus @enter="confirmFood" />
+              </div>
+              <Btn class="search-confirm" type="primary" @click="confirmFood">下一步</Btn>
             </div>
 
             <div class="modal-actions">
@@ -1606,14 +1597,6 @@ onMounted(async () => {
   flex: 1 1 auto;
 }
 
-.search-clear-btn {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
-}
-
-
 .chooser-list {
   display: grid;
   gap: 0.4rem;
@@ -1646,9 +1629,12 @@ onMounted(async () => {
   font-weight: 600;
 }
 
-.chooser-empty,
 .empty-state {
   margin-top: 0.75rem;
+}
+
+.chooser-empty,
+.empty-state {
   color: var(--text-secondary);
   font-size: 13px;
   text-align: left;

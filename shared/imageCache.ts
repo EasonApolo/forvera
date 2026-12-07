@@ -2,6 +2,7 @@ export type ImageLoadProgress = {
   percent: number | null
   loaded: number
   total: number
+  speed: number
 }
 
 const DB_NAME = 'forvera-image-cache'
@@ -11,6 +12,8 @@ const MAX_ITEMS = 30
 const MAX_BYTES = 50 * 1024 * 1024
 const MAX_SINGLE_BYTES = 20 * 1024 * 1024
 const MAX_CONCURRENT = 2
+const MAX_PARTIALS = 10
+const PARTIAL_EMIT_INTERVAL_MS = 350
 
 export const IMAGE_PRIORITY = {
   HIGH: 10,
@@ -38,7 +41,15 @@ type CachedRecord = {
   lastUsed: number
 }
 
+type PartialDownload = {
+  chunks: BlobPart[]
+  loaded: number
+  total: number
+  contentType: string
+}
+
 const memoryUrls = new Map<string, string>()
+const partialDownloads = new Map<string, PartialDownload>()
 let dbPromise: Promise<IDBDatabase | null> | null = null
 
 type QueueTask = {
@@ -269,34 +280,86 @@ async function putCachedImage(key: string, blob: Blob): Promise<void> {
 
 async function readResponseWithProgress(
   response: Response,
-  onProgress?: (progress: ImageLoadProgress) => void,
+  options?: {
+    initialChunks?: BlobPart[]
+    initialLoaded?: number
+    initialTotal?: number
+    initialContentType?: string
+    onProgress?: (progress: ImageLoadProgress) => void
+    onPartialUrl?: (url: string) => void
+    onPauseSave?: (state: PartialDownload) => void
+  },
 ): Promise<Blob> {
-  const contentType = response.headers.get('content-type') || 'image/jpeg'
-  const total = Number(response.headers.get('content-length') || 0)
+  const contentType = options?.initialContentType || response.headers.get('content-type') || 'image/jpeg'
+  const headerTotal = Number(response.headers.get('content-length') || 0)
+  const initialLoaded = options?.initialLoaded || 0
+  const total = options?.initialTotal || (headerTotal > 0 ? initialLoaded + headerTotal : 0)
+  const chunks: BlobPart[] = options?.initialChunks ? [...options.initialChunks] : []
+  let loaded = initialLoaded
 
   if (!response.body) {
     const blob = await response.blob()
-    onProgress?.({ percent: 100, loaded: blob.size, total: blob.size })
-    return blob
+    const fullBlob = chunks.length ? new Blob([...chunks, blob], { type: contentType }) : blob
+    options?.onProgress?.({ percent: 100, loaded: fullBlob.size, total: fullBlob.size, speed: 0 })
+    return fullBlob
   }
 
   const reader = response.body.getReader()
-  const chunks: BlobPart[] = []
-  let loaded = 0
+  let lastSpeedTime = Date.now()
+  let lastSpeedBytes = loaded
+  let currentSpeed = 0
+  let lastPartialEmit = 0
+  let lastPartialUrl = ''
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      loaded += value.byteLength
-      const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : null
-      onProgress?.({ percent, loaded, total })
+  const revokeLastPartial = () => {
+    if (lastPartialUrl) {
+      URL.revokeObjectURL(lastPartialUrl)
+      lastPartialUrl = ''
     }
   }
 
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        chunks.push(value)
+        loaded += value.byteLength
+
+        const now = Date.now()
+        const dtMs = now - lastSpeedTime
+        if (dtMs >= 300) {
+          currentSpeed = Math.round(((loaded - lastSpeedBytes) * 1000) / dtMs)
+          lastSpeedTime = now
+          lastSpeedBytes = loaded
+        } else if (currentSpeed === 0 && dtMs > 0) {
+          currentSpeed = Math.round(((loaded - lastSpeedBytes) * 1000) / dtMs)
+        }
+
+        const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : null
+        options?.onProgress?.({ percent, loaded, total, speed: currentSpeed })
+
+        if (options?.onPartialUrl && now - lastPartialEmit >= PARTIAL_EMIT_INTERVAL_MS && loaded > 0) {
+          lastPartialEmit = now
+          const partialBlob = new Blob(chunks, { type: contentType })
+          const nextPartialUrl = URL.createObjectURL(partialBlob)
+          revokeLastPartial()
+          lastPartialUrl = nextPartialUrl
+          options.onPartialUrl(nextPartialUrl)
+        }
+      }
+    }
+  } catch (err) {
+    revokeLastPartial()
+    if (loaded > 0 && (!total || loaded < total)) {
+      options?.onPauseSave?.({ chunks, loaded, total, contentType })
+    }
+    throw err
+  }
+
+  revokeLastPartial()
   const blob = new Blob(chunks, { type: contentType })
-  onProgress?.({ percent: 100, loaded: blob.size, total: total || blob.size })
+  options?.onProgress?.({ percent: 100, loaded: blob.size, total: total || blob.size, speed: currentSpeed })
   return blob
 }
 
@@ -311,29 +374,38 @@ export async function loadThumbImage(
   const key = normalizeImageCacheKey(url)
   const mem = memoryUrls.get(key)
   if (mem) {
-    options?.onProgress?.({ percent: 100, loaded: 1, total: 1 })
+    options?.onProgress?.({ percent: 100, loaded: 1, total: 1, speed: 0 })
     return { url: mem, fromCache: true }
   }
 
-  options?.onProgress?.({ percent: 0, loaded: 0, total: 0 })
+  options?.onProgress?.({ percent: 0, loaded: 0, total: 0, speed: 0 })
 
   return enqueueDownload(
     async () => {
       const cachedMem = memoryUrls.get(key)
       if (cachedMem) {
-        options?.onProgress?.({ percent: 100, loaded: 1, total: 1 })
+        options?.onProgress?.({ percent: 100, loaded: 1, total: 1, speed: 0 })
         return { url: cachedMem, fromCache: true }
       }
       const response = await fetch(url, { signal: options?.signal })
       if (!response.ok) {
         throw new Error(`Thumb fetch failed: ${response.status}`)
       }
-      const blob = await readResponseWithProgress(response, options?.onProgress)
+      const blob = await readResponseWithProgress(response, { onProgress: options?.onProgress })
       return { url: rememberObjectUrl(key, blob), fromCache: false }
     },
     options?.priority ?? IMAGE_PRIORITY.NORMAL,
     options?.signal,
   )
+}
+
+function savePartialDownload(key: string, partial: PartialDownload) {
+  if (!key || partial.loaded <= 0) return
+  if (partialDownloads.size >= MAX_PARTIALS && !partialDownloads.has(key)) {
+    const oldestKey = partialDownloads.keys().next().value
+    if (oldestKey) partialDownloads.delete(oldestKey)
+  }
+  partialDownloads.set(key, partial)
 }
 
 export async function loadOriginalImage(
@@ -342,31 +414,66 @@ export async function loadOriginalImage(
     signal?: AbortSignal
     priority?: number
     onProgress?: (progress: ImageLoadProgress) => void
+    onPartialUrl?: (url: string) => void
   },
 ): Promise<{ url: string; fromCache: boolean }> {
   const key = normalizeImageCacheKey(url)
   const cached = await getCachedImageUrl(url)
   if (cached) {
-    options?.onProgress?.({ percent: 100, loaded: 1, total: 1 })
+    options?.onProgress?.({ percent: 100, loaded: 1, total: 1, speed: 0 })
     return { url: cached, fromCache: true }
   }
 
-  options?.onProgress?.({ percent: 0, loaded: 0, total: 0 })
+  const existingPartial = partialDownloads.get(key)
+  options?.onProgress?.({
+    percent:
+      existingPartial && existingPartial.total > 0
+        ? Math.min(99, Math.round((existingPartial.loaded / existingPartial.total) * 100))
+        : 0,
+    loaded: existingPartial?.loaded || 0,
+    total: existingPartial?.total || 0,
+    speed: 0,
+  })
 
   return enqueueDownload(
     async () => {
       const cachedAgain = await getCachedImageUrl(url)
       if (cachedAgain) {
-        options?.onProgress?.({ percent: 100, loaded: 1, total: 1 })
+        partialDownloads.delete(key)
+        options?.onProgress?.({ percent: 100, loaded: 1, total: 1, speed: 0 })
         return { url: cachedAgain, fromCache: true }
       }
 
-      const response = await fetch(url, { signal: options?.signal })
-      if (!response.ok) {
+      const partial = partialDownloads.get(key)
+      const headers: Record<string, string> = {}
+      if (partial && partial.loaded > 0) {
+        headers.Range = `bytes=${partial.loaded}-`
+      }
+
+      const response = await fetch(url, { signal: options?.signal, headers })
+      if (!response.ok && response.status !== 206) {
+        if (response.status === 416) {
+          partialDownloads.delete(key)
+        }
         throw new Error(`Image fetch failed: ${response.status}`)
       }
 
-      const blob = await readResponseWithProgress(response, options?.onProgress)
+      const isResumed = response.status === 206 && !!partial
+      if (!isResumed) {
+        partialDownloads.delete(key)
+      }
+
+      const blob = await readResponseWithProgress(response, {
+        initialChunks: isResumed ? partial.chunks : undefined,
+        initialLoaded: isResumed ? partial.loaded : 0,
+        initialTotal: isResumed ? partial.total : 0,
+        initialContentType: isResumed ? partial.contentType : undefined,
+        onProgress: options?.onProgress,
+        onPartialUrl: options?.onPartialUrl,
+        onPauseSave: state => savePartialDownload(key, state),
+      })
+
+      partialDownloads.delete(key)
       const objectUrl = rememberObjectUrl(key, blob)
       void putCachedImage(key, blob)
       return { url: objectUrl, fromCache: false }
@@ -374,6 +481,27 @@ export async function loadOriginalImage(
     options?.priority ?? IMAGE_PRIORITY.HIGH,
     options?.signal,
   )
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB`
+  const mb = kb / 1024
+  return `${mb.toFixed(1)} MB`
+}
+
+export function formatDownloadStats(progress: ImageLoadProgress | null): string {
+  if (!progress) return ''
+  const speedText = progress.speed > 0 ? `${formatBytes(progress.speed)}/s` : '0 B/s'
+  if (progress.total > 0) {
+    return `${speedText} · ${formatBytes(progress.loaded)}/${formatBytes(progress.total)}`
+  }
+  if (progress.loaded > 0) {
+    return `${speedText} · ${formatBytes(progress.loaded)}`
+  }
+  return speedText
 }
 
 let lazyStylesInjected = false
