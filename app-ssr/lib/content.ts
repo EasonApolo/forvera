@@ -1,4 +1,5 @@
 import { parse } from './markdown'
+import { TRANSPARENT_PLACEHOLDER } from '../../shared/imageCache'
 
 function toResourcePath(url: string) {
   let path = url
@@ -45,7 +46,7 @@ export function renderPostHtml(content: string): { html: string; toc: TocItem[] 
     (_match, _origin, path) => {
       const resource = toResourcePath(path || '')
       const original = resource.replace('_thumb', '')
-      return `<img src="${toThumb(resource)}" data-original="${original}"`
+      return `<img src="${TRANSPARENT_PLACEHOLDER}" data-thumb="${toThumb(resource)}" data-original="${original}"`
     },
   )
   const toc: TocItem[] = []

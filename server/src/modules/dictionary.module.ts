@@ -29,6 +29,7 @@ const DICTIONARY_BIZ_ID = 'dictionary_look_up_word';
 interface DictionaryDocument extends Document {
   word: string;
   aiRecordId: string;
+  forgetCount?: number;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -37,6 +38,7 @@ const DictionarySchema = new Schema<DictionaryDocument>(
   {
     word: { type: String, required: true, unique: true },
     aiRecordId: { type: String, required: true, default: '' },
+    forgetCount: { type: Number, default: 0 },
   },
   {
     collection: 'dictionary',
@@ -392,6 +394,36 @@ class DictionaryService {
     return this.dictionaryModel.findOne({ word });
   }
 
+  async getWordStats(word: string) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized) return { word: '', forgetCount: 0 };
+    const doc = await this.dictionaryModel
+      .findOne({ word: normalized }, { word: 1, forgetCount: 1 })
+      .lean();
+    return {
+      word: normalized,
+      forgetCount: Number(doc?.forgetCount) || 0,
+    };
+  }
+
+  async incrementForgetCount(word: string) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized) {
+      throw new BadRequestException('word is required');
+    }
+    const doc = await this.dictionaryModel
+      .findOneAndUpdate(
+        { word: normalized },
+        { $inc: { forgetCount: 1 } },
+        { new: true },
+      )
+      .lean();
+    return {
+      word: normalized,
+      forgetCount: Number(doc?.forgetCount) || 0,
+    };
+  }
+
   async upsertAiLink(word: string, aiRecordId: string) {
     return this.dictionaryModel.findOneAndUpdate(
       { word },
@@ -590,7 +622,7 @@ class DictionaryService {
    */
   async getCategoryGroups(excludeWord?: string) {
     const rows = await this.dictionaryModel
-      .find({}, { word: 1, aiRecordId: 1, updatedAt: 1, createdAt: 1 })
+      .find({}, { word: 1, aiRecordId: 1, updatedAt: 1, createdAt: 1, forgetCount: 1 })
       .sort({ updatedAt: -1, createdAt: -1 })
       .lean();
 
@@ -606,6 +638,7 @@ class DictionaryService {
     interface WordEntry {
       word: string;
       updatedAt?: string;
+      forgetCount: number;
     }
     const toIso = (value?: Date) => {
       if (!value) return undefined;
@@ -615,6 +648,7 @@ class DictionaryService {
     const entryFor = (row: (typeof rows)[number]): WordEntry => ({
       word: row.word,
       updatedAt: toIso(row.updatedAt || row.createdAt),
+      forgetCount: Number(row.forgetCount) || 0,
     });
 
     interface CategoryNode {
@@ -669,6 +703,7 @@ class DictionaryService {
             word: entry.word,
             wordLower,
             updatedAt: entry.updatedAt,
+            forgetCount: entry.forgetCount,
           })),
         children,
       };
@@ -690,6 +725,7 @@ class DictionaryService {
             word: entry.word,
             wordLower,
             updatedAt: entry.updatedAt,
+            forgetCount: entry.forgetCount,
           }))
           .sort((a, b) => a.word.localeCompare(b.word, 'en')),
         children: [],
@@ -789,6 +825,18 @@ class DictionaryController {
   @Post('delete')
   async delete(@Body() dto: DeleteWordDTO) {
     return this.dictionaryService.deleteWord(dto);
+  }
+
+  @Public()
+  @Get('stats')
+  async stats(@Query('word') word: string) {
+    return this.dictionaryService.getWordStats(word || '');
+  }
+
+  @Public()
+  @Post('forget')
+  async forget(@Body() dto: { word?: string }) {
+    return this.dictionaryService.incrementForgetCount(dto?.word || '');
   }
 
   @Public()

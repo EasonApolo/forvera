@@ -1,9 +1,20 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import {
+  BADGE_HOLD_MS,
+  IMAGE_PRIORITY,
+  loadOriginalImage,
+  observeLazyImages,
+  PROGRESS_RING_CIRCUMFERENCE,
+  PROGRESS_RING_RADIUS,
+  progressDashOffset,
+  type ImageLoadProgress,
+} from '../../shared/imageCache'
 
 type View = {
   url: string
+  originalUrl: string
   thumbUrl: string
   width: number
   height: number
@@ -52,7 +63,12 @@ export function PostImageViewer({ postId }: { postId: string }) {
   const [rotation, setRotation] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [frame, setFrame] = useState({ width: 0, height: 0 })
+  const [badgeMode, setBadgeMode] = useState<'progress' | 'cache' | null>(null)
+  const [badgeVisible, setBadgeVisible] = useState(false)
+  const [progress, setProgress] = useState<ImageLoadProgress | null>(null)
   const loaded = useRef<Record<string, boolean>>({})
+  const abortRef = useRef<AbortController | null>(null)
+  const hideBadgeTimer = useRef<number | null>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const originalRef = useRef<HTMLImageElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -66,6 +82,8 @@ export function PostImageViewer({ postId }: { postId: string }) {
     midY: 0,
   })
   const dragOrigin = useRef({ x: 0, y: 0 })
+  const pointerDownPos = useRef({ x: 0, y: 0 })
+  const dragMoved = useRef(false)
   const live = useRef({ scale: 1, x: 0, y: 0 })
 
   useEffect(() => {
@@ -92,7 +110,28 @@ export function PostImageViewer({ postId }: { postId: string }) {
     live.current = { ...live.current, scale: 2, x: 0, y: 0 }
   }
 
+  const clearBadgeTimer = () => {
+    if (hideBadgeTimer.current !== null) {
+      window.clearTimeout(hideBadgeTimer.current)
+      hideBadgeTimer.current = null
+    }
+  }
+
+  const scheduleBadgeHide = () => {
+    clearBadgeTimer()
+    hideBadgeTimer.current = window.setTimeout(() => {
+      setBadgeVisible(false)
+      hideBadgeTimer.current = null
+    }, BADGE_HOLD_MS)
+  }
+
   const close = () => {
+    clearBadgeTimer()
+    abortRef.current?.abort()
+    abortRef.current = null
+    setBadgeVisible(false)
+    setBadgeMode(null)
+    setProgress(null)
     pointers.current.clear()
     setDragging(false)
     resetTransform()
@@ -107,7 +146,7 @@ export function PostImageViewer({ postId }: { postId: string }) {
     const sourceWidth = image?.naturalWidth || view.width
     const sourceHeight = image?.naturalHeight || view.height
     if (!sourceWidth || !sourceHeight) return
-    const fit = Math.min(stage.clientWidth / sourceWidth, stage.clientHeight / sourceHeight, 1)
+    const fit = Math.min((stage.clientWidth * 0.96) / sourceWidth, (stage.clientHeight * 0.92) / sourceHeight, 1)
     setFrame({
       width: Math.round(sourceWidth * fit),
       height: Math.round(sourceHeight * fit),
@@ -118,27 +157,70 @@ export function PostImageViewer({ postId }: { postId: string }) {
     const container = document.querySelector('.post-page .content')
     if (!container) return
     const images = Array.from(container.querySelectorAll('img'))
+    const stopObserving = observeLazyImages(container, {
+      getOriginalUrl: img => toOriginal(img.getAttribute('data-original') || img.getAttribute('src') || img.src),
+      getThumbUrl: img => img.getAttribute('data-thumb') || (img.getAttribute('src')?.startsWith('data:') ? '' : img.getAttribute('src') || ''),
+      parseSize,
+    })
+
     const onClick = (event: Event) => {
       const image = event.currentTarget as HTMLImageElement
       event.preventDefault()
       event.stopPropagation()
       const original = toOriginal(image.getAttribute('data-original') || image.getAttribute('src') || image.src)
       if (!original) return
-      if (image.getAttribute('src') !== original) image.setAttribute('src', original)
       const size = parseSize(original)
+      clearBadgeTimer()
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
       pointers.current.clear()
       setDragging(false)
       resetTransform()
       setFrame({ width: 0, height: 0 })
+      setBadgeMode(loaded.current[original] ? 'cache' : 'progress')
+      setBadgeVisible(true)
+      setProgress({ percent: loaded.current[original] ? 100 : 0, loaded: 0, total: 0 })
       setView({
-        url: original,
+        url: '',
+        originalUrl: original,
         thumbUrl: loaded.current[original] ? '' : toThumb(original),
         width: size?.width || 0,
         height: size?.height || 0,
       })
+
+      void loadOriginalImage(original, {
+        signal: controller.signal,
+        priority: IMAGE_PRIORITY.HIGH,
+        onProgress: next => {
+          if (controller.signal.aborted) return
+          setProgress(next)
+        },
+      })
+        .then(({ url: resolvedUrl, fromCache }) => {
+          if (controller.signal.aborted) return
+          loaded.current[original] = true
+          image.dataset.imgLoaded = '1'
+          if (image.getAttribute('src') !== resolvedUrl) {
+            image.setAttribute('src', resolvedUrl)
+          }
+          setBadgeMode(fromCache ? 'cache' : 'progress')
+          setProgress({ percent: 100, loaded: 1, total: 1 })
+          setBadgeVisible(true)
+          scheduleBadgeHide()
+          setView(current => (current && current.originalUrl === original ? { ...current, url: resolvedUrl } : current))
+        })
+        .catch(err => {
+          if (controller.signal.aborted || err?.name === 'AbortError') return
+          setBadgeVisible(false)
+          setView(current => (current && current.originalUrl === original ? { ...current, url: original } : current))
+        })
     }
     images.forEach(image => image.addEventListener('click', onClick))
-    return () => images.forEach(image => image.removeEventListener('click', onClick))
+    return () => {
+      stopObserving()
+      images.forEach(image => image.removeEventListener('click', onClick))
+    }
   }, [postId])
 
   useEffect(() => {
@@ -193,6 +275,8 @@ export function PostImageViewer({ postId }: { postId: string }) {
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     pointers.current.set(event.pointerId, { clientX: event.clientX, clientY: event.clientY })
     event.currentTarget.setPointerCapture?.(event.pointerId)
+    dragMoved.current = false
+    pointerDownPos.current = { x: event.clientX, y: event.clientY }
     if (pointers.current.size >= 2) {
       const rect = stageRef.current?.getBoundingClientRect()
       const points = Array.from(pointers.current.values()).slice(0, 2)
@@ -244,6 +328,9 @@ export function PostImageViewer({ postId }: { postId: string }) {
       return
     }
     if (!dragging || live.current.scale <= 1) return
+    if (Math.hypot(event.clientX - pointerDownPos.current.x, event.clientY - pointerDownPos.current.y) > 4) {
+      dragMoved.current = true
+    }
     const x = event.clientX - dragOrigin.current.x
     const y = event.clientY - dragOrigin.current.y
     live.current = { ...live.current, x, y }
@@ -267,21 +354,59 @@ export function PostImageViewer({ postId }: { postId: string }) {
   const frameHeight = frame.height
   const transform = `translate(${translate.x}px, ${translate.y}px) scale(${scale}) rotate(${rotation}deg)`
 
+  const onRootClick = () => {
+    if (dragMoved.current) {
+      dragMoved.current = false
+      return
+    }
+    close()
+  }
+
   return (
     <div
       ref={rootRef}
       className="image-viewer"
-      onClick={close}
+      onClick={onRootClick}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
     >
       <div className="viewer-bg" />
-      <button type="button" className="viewer-circle viewer-close" aria-label="close" onClick={event => { event.stopPropagation(); close() }}>
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M6.5 6.5l11 11m0-11l-11 11" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
-        </svg>
-      </button>
+      <div className="viewer-top-right" onClick={event => event.stopPropagation()}>
+        {badgeMode ? (
+          <div
+            className={`viewer-circle viewer-badge${badgeVisible ? ' is-visible' : ''}${badgeMode === 'progress' && progress?.percent === null ? ' is-spin' : ''}`}
+            aria-hidden="true"
+          >
+            {badgeMode === 'cache' ? (
+              <svg viewBox="0 0 24 24">
+                <path d="M13.5 2.5L5.5 13.5h5.5l-1 8 8-11h-5.5l1-8z" fill="currentColor" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r={PROGRESS_RING_RADIUS} fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2.5" />
+                <circle
+                  cx="12"
+                  cy="12"
+                  r={PROGRESS_RING_RADIUS}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeDasharray={PROGRESS_RING_CIRCUMFERENCE}
+                  strokeDashoffset={progressDashOffset(progress?.percent ?? 0)}
+                  transform="rotate(-90 12 12)"
+                />
+              </svg>
+            )}
+          </div>
+        ) : null}
+        <button type="button" className="viewer-circle viewer-close" aria-label="close" onClick={close}>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6.5 6.5l11 11m0-11l-11 11" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+          </svg>
+        </button>
+      </div>
       <div className="viewer-tools" onClick={event => event.stopPropagation()}>
         <button
           type="button"
@@ -305,23 +430,25 @@ export function PostImageViewer({ postId }: { postId: string }) {
           {view.thumbUrl ? (
             <img className="viewer-thumb" src={view.thumbUrl} alt="" draggable={false} style={{ width: frameWidth, height: frameHeight }} />
           ) : null}
-          <img
-            ref={originalRef}
-            className="viewer-original"
-            src={view.url}
-            alt=""
-            draggable={false}
-            style={{
-              width: frameWidth,
-              height: frameHeight,
-              cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'default',
-            }}
-            onLoad={() => {
-              loaded.current[view.url] = true
-              setView(current => current && current.url === view.url ? { ...current, thumbUrl: '' } : current)
-              updateLayout()
-            }}
-          />
+          {view.url ? (
+            <img
+              ref={originalRef}
+              className="viewer-original"
+              src={view.url}
+              alt=""
+              draggable={false}
+              style={{
+                width: frameWidth,
+                height: frameHeight,
+                cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'default',
+              }}
+              onLoad={() => {
+                loaded.current[view.originalUrl] = true
+                setView(current => current && current.originalUrl === view.originalUrl ? { ...current, thumbUrl: '' } : current)
+                updateLayout()
+              }}
+            />
+          ) : null}
         </div>
       </div>
     </div>

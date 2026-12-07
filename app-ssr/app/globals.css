@@ -626,11 +626,38 @@ code {
   display: block;
 }
 
-.viewer-close {
+.viewer-top-right {
   position: absolute;
   top: 1rem;
   right: 1rem;
   z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.viewer-badge {
+  cursor: default;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.28s ease;
+}
+
+.viewer-badge.is-visible {
+  opacity: 0.78;
+}
+
+.viewer-badge.is-spin svg {
+  animation: viewer-spin 0.85s linear infinite;
+}
+
+@keyframes viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.viewer-close {
   width: 36px;
   height: 36px;
 }
@@ -644,13 +671,12 @@ code {
 
 .viewer-stage {
   position: relative;
-  width: min(96vw, 1000px);
-  height: min(92vh, 900px);
+  width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  border-radius: 8px;
+  overflow: visible;
   z-index: 2;
 }
 
@@ -681,9 +707,12 @@ code {
 }
 
 @media (max-width: 768px) {
-  .viewer-close {
+  .viewer-top-right {
     top: 0.75rem;
     right: 0.75rem;
+  }
+
+  .viewer-close {
     width: 40px;
     height: 40px;
   }

@@ -58,7 +58,7 @@ const streamStatus = ref<'connecting' | 'streaming'>('connecting')
 const analysisError = ref('')
 const searchResults = ref<Partial<DictionaryRecord>[]>([])
 
-type CategoryWord = { word: string; wordLower: string; updatedAt?: string }
+type CategoryWord = { word: string; wordLower: string; updatedAt?: string; forgetCount?: number }
 type CategoryNode = {
   label: string
   count: number
@@ -166,7 +166,7 @@ const loadLearningWords = async () => {
 
 // ==================== 全部词汇（最近按查询时间，全部按字母分组） ====================
 
-type AllWord = { word: string; updatedAt: number }
+type AllWord = { word: string; updatedAt: number; forgetCount: number }
 
 /** 分类树里包含所有已查过的词（含未分类组），摊平去重，保留最近一次查询时间 */
 const allWords = computed(() => {
@@ -176,9 +176,16 @@ const allWords = computed(() => {
     const node = stack.pop()!
     for (const item of node.words) {
       const updatedAt = item.updatedAt ? Date.parse(item.updatedAt) : 0
+      const forgetCount = Number(item.forgetCount) || 0
       const prev = unique.get(item.wordLower)
       if (!prev || updatedAt > prev.updatedAt) {
-        unique.set(item.wordLower, { word: item.word, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 })
+        unique.set(item.wordLower, {
+          word: item.word,
+          updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          forgetCount: Math.max(prev?.forgetCount || 0, forgetCount),
+        })
+      } else if (forgetCount > prev.forgetCount) {
+        prev.forgetCount = forgetCount
       }
     }
     stack.push(...node.children)
@@ -186,11 +193,46 @@ const allWords = computed(() => {
   return Array.from(unique.values())
 })
 
-const allWordMode = ref<'recent' | 'all'>('recent')
+const allWordMode = ref<'recent' | 'forget' | 'all'>('recent')
 
 const recentWords = computed(() =>
   [...allWords.value].sort((a, b) => b.updatedAt - a.updatedAt || a.word.localeCompare(b.word, 'en')),
 )
+
+const forgetWordGroups = computed(() => {
+  const sorted = [...allWords.value].sort(
+    (a, b) => b.forgetCount - a.forgetCount || b.updatedAt - a.updatedAt || a.word.localeCompare(b.word, 'en'),
+  )
+  const groups: { count: number; words: AllWord[] }[] = []
+  for (const item of sorted) {
+    const last = groups[groups.length - 1]
+    if (last && last.count === item.forgetCount) {
+      last.words.push(item)
+    } else {
+      groups.push({ count: item.forgetCount, words: [item] })
+    }
+  }
+  return groups
+})
+
+const allWordsListRef = ref<HTMLElement | null>(null)
+const existingLetters = computed(() => new Set(allWordGroups.value.map((g) => g.letter)))
+const alphabetLetters = computed(() => {
+  const base = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
+  if (existingLetters.value.has('#')) base.push('#')
+  return base
+})
+
+const jumpToLetter = (letter: string) => {
+  const listEl = allWordsListRef.value
+  if (!listEl || !existingLetters.value.has(letter)) return
+  const target = listEl.querySelector(`[data-letter="${letter}"]`) as HTMLElement | null
+  if (!target) return
+  listEl.scrollTo({
+    top: target.offsetTop - listEl.offsetTop,
+    behavior: 'smooth',
+  })
+}
 
 const allWordGroups = computed(() => {
   const sorted = [...allWords.value].sort((a, b) => a.word.toLowerCase().localeCompare(b.word.toLowerCase()))
@@ -356,6 +398,10 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     result.value = null
     streamText.value = ''
     streamModelId.value = ''
+    if (!isRegenerate) {
+      revealed.value = false
+      forgetCount.value = 0
+    }
   }
 
   let handoff = false
@@ -453,7 +499,12 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     }
 
     if (epoch !== lookupEpoch) return
-    await Promise.allSettled([loadSearchPanel(word.value), loadCategoryGroups(), loadLearningWords()])
+    await Promise.allSettled([
+      loadWordStats(result.value?.word || word.value),
+      loadSearchPanel(word.value),
+      loadCategoryGroups(),
+      loadLearningWords(),
+    ])
     if (epoch !== lookupEpoch) return
     showSearchPanel.value = false
     currentTab.value = 'list'
@@ -479,6 +530,51 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     await Promise.allSettled([loadSearchPanel(word.value), loadCategoryGroups(), loadLearningWords()])
   } finally {
     if (!handoff && epoch === lookupEpoch) loading.value = false
+  }
+}
+
+const revealed = ref(false)
+const forgetCount = ref(0)
+const forgetting = ref(false)
+
+const forgetCountStyle = computed(() => {
+  const n = Math.max(0, forgetCount.value)
+  return {
+    fontSize: `${Math.min(22, 12 + n * 1.5)}px`,
+    fontWeight: Math.min(900, 400 + n * 100),
+  }
+})
+
+const loadWordStats = async (targetWord: string) => {
+  const q = `${targetWord || ''}`.trim()
+  if (!q) return
+  try {
+    const res = await request('dictionary/stats', 'get', { word: q }, { withCredentials: false })
+    if (word.value.trim().toLowerCase() === q.toLowerCase() || result.value?.word?.toLowerCase() === q.toLowerCase()) {
+      forgetCount.value = Number(res?.forgetCount) || 0
+    }
+  } catch {
+    // ignore stats fetch failure
+  }
+}
+
+const revealWord = () => {
+  revealed.value = true
+}
+
+const handleForgot = async () => {
+  const target = (result.value?.word || word.value || '').trim()
+  if (!target || forgetting.value) return
+  forgetting.value = true
+  try {
+    const res = await request('dictionary/forget', 'post', { word: target }, { withCredentials: false })
+    forgetCount.value = Number(res?.forgetCount) || forgetCount.value + 1
+    void loadCategoryGroups()
+  } catch {
+    forgetCount.value += 1
+  } finally {
+    forgetting.value = false
+    revealed.value = true
   }
 }
 
@@ -681,6 +777,12 @@ onUnmounted(() => {
     <template #content>
       <PageHeader>
         <template #right>
+          <span
+            v-if="pageMode === 'word' && word && !loading && !analysisError && result"
+            class="forget-stats"
+          >
+            忘记次数：<span class="forget-count-num" :style="forgetCountStyle">{{ forgetCount }}</span>
+          </span>
           <Btn v-if="pageMode === 'word' && word && !loading && isAdmin" small @click="requery"
             >重新查询</Btn
           >
@@ -690,7 +792,7 @@ onUnmounted(() => {
         </template>
       </PageHeader>
       <Card v-if="pageMode === 'home'">
-        <template #title>分类<span class="learning-total">（{{ categoryWordCount }}）</span></template>
+        <template #title>分类</template>
         <div v-if="categoryTree.length" ref="categoryColumnsRef" class="category-columns">
           <div
             v-for="(column, columnIndex) in categoryColumns"
@@ -735,25 +837,47 @@ onUnmounted(() => {
             <span>全部词汇<span class="learning-total">（{{ allWordCount }}）</span></span>
             <span class="all-words-mode">
               <Btn small :type="allWordMode === 'recent' ? 'primary' : undefined" @click="allWordMode = 'recent'">最近</Btn>
-              <Btn small :type="allWordMode === 'all' ? 'primary' : undefined" @click="allWordMode = 'all'">全部</Btn>
+              <Btn small :type="allWordMode === 'forget' ? 'primary' : undefined" @click="allWordMode = 'forget'">难记</Btn>
+              <Btn small :type="allWordMode === 'all' ? 'primary' : undefined" @click="allWordMode = 'all'">alphabet</Btn>
             </span>
           </div>
         </template>
-        <div class="all-words-list">
-          <div v-if="!allWordCount" class="category-empty">no result</div>
-          <template v-if="allWordMode === 'recent'">
-            <div class="word-chip" v-for="item in recentWords" :key="item.word" @click="goWord(item.word)">
-              {{ item.word }}
-            </div>
-          </template>
-          <template v-else>
-            <template v-for="group in allWordGroups" :key="group.letter">
-              <div class="letter-header">{{ group.letter }}</div>
-              <div class="word-chip" v-for="item in group.words" :key="item" @click="goWord(item)">
-                {{ item }}
+        <div class="all-words-body" :class="{ 'with-index': allWordMode === 'all' && allWordCount }">
+          <div ref="allWordsListRef" class="all-words-list">
+            <div v-if="!allWordCount" class="category-empty">no result</div>
+            <template v-else-if="allWordMode === 'recent'">
+              <div class="word-chip" v-for="item in recentWords" :key="item.word" @click="goWord(item.word)">
+                {{ item.word }}
               </div>
             </template>
-          </template>
+            <template v-else-if="allWordMode === 'forget'">
+              <template v-for="group in forgetWordGroups" :key="group.count">
+                <div class="letter-header">{{ group.count }} 次</div>
+                <div class="word-chip" v-for="item in group.words" :key="item.word" @click="goWord(item.word)">
+                  {{ item.word }}
+                </div>
+              </template>
+            </template>
+            <template v-else>
+              <template v-for="group in allWordGroups" :key="group.letter">
+                <div class="letter-header" :data-letter="group.letter">{{ group.letter }}</div>
+                <div class="word-chip" v-for="item in group.words" :key="item" @click="goWord(item)">
+                  {{ item }}
+                </div>
+              </template>
+            </template>
+          </div>
+          <div v-if="allWordMode === 'all' && allWordCount" class="alphabet-index">
+            <div
+              v-for="letter in alphabetLetters"
+              :key="letter"
+              class="alphabet-letter"
+              :class="{ disabled: !existingLetters.has(letter) }"
+              @click="jumpToLetter(letter)"
+            >
+              {{ letter }}
+            </div>
+          </div>
         </div>
       </Card>
 
@@ -793,7 +917,15 @@ onUnmounted(() => {
         <div class="error-title">查询失败</div>
         <div class="error-message">{{ analysisError }}</div>
       </div>
-      <div class="display" v-if="pageMode === 'word' && result">
+      <div
+        v-if="pageMode === 'word' && !loading && !analysisError && result && !revealed"
+        class="reveal-gate"
+        @click="revealWord"
+      >
+        <div class="reveal-hint">已记住，查看</div>
+        <Btn type="primary" :loading="forgetting" @click.stop="handleForgot">又忘了！</Btn>
+      </div>
+      <div class="display" v-if="pageMode === 'word' && result && revealed">
         <div class="word">{{ result.word }}</div>
         <div v-if="pronunciationLine" class="word-phonetic">{{ pronunciationLine }}</div>
         <div v-if="result.briefMeanings" class="word-brief">{{ result.briefMeanings }}</div>
@@ -988,11 +1120,20 @@ onUnmounted(() => {
   font-weight: normal;
 }
 
-// 全部词汇卡片：最近为时间顺序，全部为字母分组 + 词块
+// 全部词汇卡片：最近为时间顺序，难记按次数分组，alphabet 为字母分组 + 右侧快捷索引
+.all-words-body {
+  display: flex;
+  align-items: stretch;
+  gap: 0.25rem;
+}
+
 .all-words-list {
+  flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
   display: flex;
   flex-wrap: wrap;
+  align-content: flex-start;
   gap: 0.35rem 0.45rem;
   max-height: 22rem;
   overflow-y: auto;
@@ -1010,6 +1151,9 @@ onUnmounted(() => {
   }
 
   .word-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
     padding: 0.2rem 0.5rem;
     border-radius: 6px;
     background: var(--bg);
@@ -1022,6 +1166,74 @@ onUnmounted(() => {
     &:hover {
       color: var(--primary-color);
     }
+
+    .chip-count {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+  }
+}
+
+.alphabet-index {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  max-height: 22rem;
+  padding: 0.1rem 0.15rem;
+  user-select: none;
+
+  .alphabet-letter {
+    font-size: 10px;
+    line-height: 1;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 1px 3px;
+    border-radius: 3px;
+    transition: color 0.15s ease;
+
+    &:hover:not(.disabled) {
+      color: var(--primary-color);
+      font-weight: 700;
+    }
+
+    &.disabled {
+      opacity: 0.3;
+      cursor: default;
+    }
+  }
+}
+
+.forget-stats {
+  display: inline-flex;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-right: 0.25rem;
+  line-height: 1;
+
+  .forget-count-num {
+    color: var(--text);
+    margin-left: 1px;
+    transition: font-size 0.15s ease;
+  }
+}
+
+.reveal-gate {
+  min-height: 55vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  cursor: pointer;
+  user-select: none;
+
+  .reveal-hint {
+    font-size: 13px;
+    color: var(--text-secondary);
   }
 }
 
@@ -1101,13 +1313,17 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  max-height: 45vh;
+  overflow-y: auto;
+  margin-bottom: 0.5rem;
   .empty-text {
     text-align: left;
     font-size: 12px;
     color: var(--text-secondary);
   }
   .item {
-    width: calc(100% - 1.3rem);
+    width: 100%;
+    box-sizing: border-box;
     padding: 0.5rem 0.65rem;
     // border: 1px solid var(--border-light);
     border-radius: 8px;

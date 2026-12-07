@@ -1,4 +1,5 @@
 import { ip } from '../config'
+import { observeLazyImages, TRANSPARENT_PLACEHOLDER } from '../../../shared/imageCache'
 
 const backendBase = ip.replace(/\/+$/, '')
 
@@ -70,24 +71,31 @@ export const rewriteContentImagesForViewer = (html: string) => {
   const regex = /<img src="(https?:\/\/[^\/]+)?(\/[^"]+)"/g
   return html.replace(regex, (_, _origin, path) => {
     const { thumb, original } = toViewerUrls(path || '')
-    return `<img src="${thumb}" data-original="${original}"`
+    return `<img src="${TRANSPARENT_PLACEHOLDER}" data-thumb="${thumb}" data-original="${original}"`
   })
 }
+
+const lazyCleanups = new WeakMap<HTMLElement, () => void>()
 
 export const bindContentImagesForViewer = (
   container: HTMLElement,
   onPreview: (url: string) => void
 ) => {
+  lazyCleanups.get(container)?.()
+  const stopObserving = observeLazyImages(container, {
+    getOriginalUrl: img => toViewerOriginalUrl(img.getAttribute('data-original') || img.src),
+    getThumbUrl: img => img.getAttribute('data-thumb') || (img.src.startsWith('data:') ? '' : img.src),
+    parseSize: parseImageSizeFromUrl,
+  })
+  lazyCleanups.set(container, stopObserving)
+
   const images = Array.from(container.querySelectorAll('img')) as HTMLImageElement[]
   images.forEach(image => {
+    const original = image.getAttribute('data-original') || image.src
+    const originalUrl = toViewerOriginalUrl(original)
     image.style.cursor = 'zoom-in'
     image.onclick = (event) => {
       event.stopPropagation()
-      const original = image.getAttribute('data-original') || image.src
-      const originalUrl = toViewerOriginalUrl(original)
-      if (image.src !== originalUrl) {
-        image.src = originalUrl
-      }
       onPreview(originalUrl)
     }
   })

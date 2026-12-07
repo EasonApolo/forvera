@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import CircleBtn from './CircleBtn.vue';
+
+const inputRef = ref<HTMLInputElement | null>(null)
 
 const props = withDefaults(
   defineProps<{
@@ -44,30 +46,39 @@ const onKeydown = (event: KeyboardEvent) => {
 const onClickClear = () => {
   emit('update:modelValue', '')
   emit('clear')
+  if (document.activeElement !== inputRef.value) {
+    inputRef.value?.focus({ preventScroll: true })
+  }
 }
 </script>
 
 <template>
   <div class="input-wrapper">
     <input
+      ref="inputRef"
       v-bind="$attrs"
       class="input"
-      :class="{ small: small }"
+      :class="{ small: small, 'has-clear': allowClear && modelValue }"
       :type="inputType"
       :value="modelValue"
       :placeholder="placeholder"
       @input="onInput"
       @keydown="onKeydown"
     />
-    <CircleBtn
+    <div
       v-if="allowClear && modelValue"
-      class="search-clear-btn"
-      icon="close"
-      :size="small ? 16 : 20"
-      :font-size="11"
+      class="clear-hit"
       aria-label="清除"
+      @mousedown.prevent
       @click="onClickClear"
-    />
+    >
+      <CircleBtn
+        class="search-clear-btn"
+        icon="close"
+        :size="small ? 16 : 20"
+        :font-size="11"
+      />
+    </div>
   </div>
 </template>
 
@@ -75,12 +86,21 @@ const onClickClear = () => {
 .input-wrapper {
   position: relative;
 
-  .search-clear-btn {
+  .clear-hit {
     position: absolute;
-    right: 6px;
-    top: 50%;
-    transform: translateY(-50%);
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
     z-index: 100;
+  }
+
+  .search-clear-btn {
+    pointer-events: none;
   }
 }
 .input {
@@ -118,10 +138,18 @@ const onClickClear = () => {
     transition: background-color 9999s ease-out 0s;
   }
 
+  &.has-clear {
+    padding-right: 2rem;
+  }
+
   &.small {
     padding: 0.45rem 0.6rem;
     border-radius: 0.6rem;
     font-size: 13px;
+
+    &.has-clear {
+      padding-right: 1.85rem;
+    }
   }
 }
 </style>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useImageStore } from '../store/image'
+import { PROGRESS_RING_CIRCUMFERENCE, PROGRESS_RING_RADIUS, progressDashOffset } from '../../../shared/imageCache'
 import CircleBtn from './CircleBtn.vue'
 
 const imageStore = useImageStore()
@@ -12,6 +13,9 @@ const rotation = ref(0)
 const dragging = ref(false)
 const startX = ref(0)
 const startY = ref(0)
+const pointerDownX = ref(0)
+const pointerDownY = ref(0)
+const dragMoved = ref(false)
 const stageRef = ref<HTMLElement | null>(null)
 const originalRef = ref<HTMLImageElement | null>(null)
 const stageWidth = ref(0)
@@ -51,8 +55,8 @@ const updateLayout = () => {
   }
 
   const fitScale = Math.min(
-    stageWidth.value / sourceWidth,
-    stageHeight.value / sourceHeight,
+    (stageWidth.value * 0.96) / sourceWidth,
+    (stageHeight.value * 0.92) / sourceHeight,
     1
   )
   frameWidth.value = Math.round(sourceWidth * fitScale)
@@ -109,10 +113,19 @@ const closeViewer = () => {
   imageStore.stopPreview()
 }
 
-const onOriginalLoad = () => {
-  if (imageStore.url) {
-    imageStore.markOriginalLoaded(imageStore.url)
+const onBackdropClick = () => {
+  if (dragMoved.value) {
+    dragMoved.value = false
+    return
   }
+  closeViewer()
+}
+
+const onOriginalLoad = () => {
+  if (imageStore.originalUrl) {
+    imageStore.markOriginalLoaded(imageStore.originalUrl)
+  }
+  imageStore.thumbUrl = ''
   updateLayout()
 }
 
@@ -177,6 +190,9 @@ const onPointerDown = (event: PointerEvent) => {
   })
   const target = event.currentTarget as HTMLElement | null
   target?.setPointerCapture?.(event.pointerId)
+  dragMoved.value = false
+  pointerDownX.value = event.clientX
+  pointerDownY.value = event.clientY
 
   if (activePointers.size >= 2) {
     beginPinch()
@@ -210,6 +226,9 @@ const onPointerMove = (event: PointerEvent) => {
 
   if (!dragging.value || scale.value <= 1) {
     return
+  }
+  if (Math.hypot(event.clientX - pointerDownX.value, event.clientY - pointerDownY.value) > 4) {
+    dragMoved.value = true
   }
   translateX.value = event.clientX - startX.value
   translateY.value = event.clientY - startY.value
@@ -279,14 +298,44 @@ watch(
     <div
       v-if="imageStore.show"
       class="image-viewer"
-      @click="closeViewer"
+      @click="onBackdropClick"
       @wheel.prevent="onWheel"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
     >
-      <div class="viewer-bg" @click="closeViewer"></div>
-      <CircleBtn class="close-btn" variant="overlay" icon="close" aria-label="close" :size="36" :mobile-size="40" @click.stop="closeViewer" />
+      <div class="viewer-bg" @click.stop="onBackdropClick"></div>
+      <div class="top-right" @click.stop>
+        <div
+          v-if="imageStore.badgeMode"
+          class="viewer-badge"
+          :class="{
+            'is-visible': imageStore.badgeVisible,
+            'is-spin': imageStore.badgeMode === 'progress' && imageStore.progressPercent === null,
+          }"
+          aria-hidden="true"
+        >
+          <svg v-if="imageStore.badgeMode === 'cache'" viewBox="0 0 24 24">
+            <path d="M13.5 2.5L5.5 13.5h5.5l-1 8 8-11h-5.5l1-8z" fill="currentColor" />
+          </svg>
+          <svg v-else viewBox="0 0 24 24">
+            <circle :cx="12" :cy="12" :r="PROGRESS_RING_RADIUS" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="2.5" />
+            <circle
+              :cx="12"
+              :cy="12"
+              :r="PROGRESS_RING_RADIUS"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              :stroke-dasharray="PROGRESS_RING_CIRCUMFERENCE"
+              :stroke-dashoffset="progressDashOffset(imageStore.progressPercent)"
+              transform="rotate(-90 12 12)"
+            />
+          </svg>
+        </div>
+        <CircleBtn class="close-btn" variant="overlay" icon="close" aria-label="close" :size="36" :mobile-size="40" @click="closeViewer" />
+      </div>
       <div class="toolbox" @click.stop>
         <CircleBtn variant="overlay" aria-label="rotate-right" :size="34" :mobile-size="36" @click="rotateRight">
           <img class="rotate-icon" src="/rotate.svg" alt="" aria-hidden="true" />
@@ -315,6 +364,7 @@ watch(
             draggable="false"
           />
           <img
+            v-if="imageStore.url"
             class="original-layer"
             :src="imageStore.url"
             ref="originalRef"
@@ -351,11 +401,59 @@ watch(
   background: rgba(0, 0, 0, 0.65);
 }
 
-.close-btn {
+.top-right {
   position: absolute;
   top: 1rem;
   right: 1rem;
   z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.viewer-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--card-bg);
+  color: var(--text-color);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.28s ease;
+}
+
+.viewer-badge.is-visible {
+  opacity: 0.78;
+}
+
+.viewer-badge svg {
+  width: 60%;
+  height: 60%;
+  display: block;
+}
+
+.viewer-badge.is-spin svg {
+  animation: viewer-spin 0.85s linear infinite;
+}
+
+@keyframes viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 768px) {
+  .viewer-badge {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+.close-btn {
+  position: relative;
 }
 
 .image-viewer :deep(.circle-btn) {
@@ -381,7 +479,7 @@ watch(
 }
 
 @media (max-width: 768px) {
-  .close-btn {
+  .top-right {
     top: 0.75rem;
     right: 0.75rem;
   }
@@ -395,13 +493,12 @@ watch(
 
 .stage {
   position: relative;
-  width: min(96vw, 1000px);
-  height: min(92vh, 900px);
+  width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  border-radius: 8px;
+  overflow: visible;
   z-index: 2;
 }
 

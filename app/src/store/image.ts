@@ -1,18 +1,33 @@
 import { defineStore } from 'pinia'
 import { parseImageSizeFromUrl, toViewerUrls } from '@/components/imageViewer'
+import { BADGE_HOLD_MS, loadOriginalImage } from '../../../shared/imageCache'
+
+let activeAbortController: AbortController | null = null
+let hideBadgeTimer: number | null = null
+
+function clearBadgeTimer() {
+  if (hideBadgeTimer !== null) {
+    window.clearTimeout(hideBadgeTimer)
+    hideBadgeTimer = null
+  }
+}
 
 export const useImageStore = defineStore('image', {
   state: () => {
     return {
       url: '',
+      originalUrl: '',
       thumbUrl: '',
       width: 0,
       height: 0,
+      badgeMode: null as 'progress' | 'cache' | null,
+      badgeVisible: false,
+      progressPercent: 0 as number | null,
       loadedOriginals: {} as Record<string, boolean>,
     }
   },
   getters: {
-    show: state => !!state.url || !!state.thumbUrl
+    show: state => !!state.url || !!state.thumbUrl || !!state.originalUrl
   },
   actions: {
     markOriginalLoaded(url: string) {
@@ -20,18 +35,63 @@ export const useImageStore = defineStore('image', {
       this.loadedOriginals[url] = true
     },
     preview(url: string) {
+      clearBadgeTimer()
+      activeAbortController?.abort()
+      const controller = new AbortController()
+      activeAbortController = controller
+
       const { original, thumb } = toViewerUrls(url)
       const size = parseImageSizeFromUrl(original)
-      this.url = original
-      this.thumbUrl = this.loadedOriginals[original] ? '' : thumb
+      const alreadyLoaded = !!this.loadedOriginals[original]
+      this.originalUrl = original
+      this.url = ''
+      this.thumbUrl = alreadyLoaded ? '' : thumb
       this.width = size?.width || 0
       this.height = size?.height || 0
+      this.badgeMode = alreadyLoaded ? 'cache' : 'progress'
+      this.badgeVisible = true
+      this.progressPercent = alreadyLoaded ? 100 : 0
+
+      void loadOriginalImage(original, {
+        signal: controller.signal,
+        onProgress: next => {
+          if (controller.signal.aborted || this.originalUrl !== original) return
+          this.progressPercent = next.percent
+        },
+      })
+        .then(({ url: resolvedUrl, fromCache }) => {
+          if (controller.signal.aborted || this.originalUrl !== original) return
+          this.loadedOriginals[original] = true
+          this.url = resolvedUrl
+          this.badgeMode = fromCache ? 'cache' : 'progress'
+          this.progressPercent = 100
+          this.badgeVisible = true
+          clearBadgeTimer()
+          hideBadgeTimer = window.setTimeout(() => {
+            if (this.originalUrl === original) {
+              this.badgeVisible = false
+            }
+            hideBadgeTimer = null
+          }, BADGE_HOLD_MS)
+        })
+        .catch(err => {
+          if (controller.signal.aborted || err?.name === 'AbortError' || this.originalUrl !== original) return
+          this.badgeVisible = false
+          this.url = original
+        })
     },
     stopPreview() {
+      clearBadgeTimer()
+      activeAbortController?.abort()
+      activeAbortController = null
       this.url = ''
+      this.originalUrl = ''
       this.thumbUrl = ''
       this.width = 0
       this.height = 0
+      this.badgeMode = null
+      this.badgeVisible = false
+      this.progressPercent = 0
     }
   }
 })

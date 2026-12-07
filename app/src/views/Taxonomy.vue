@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import List from '@/components/layout/List.vue'
+import PageHeader from '@/components/layout/PageHeader.vue'
 import Btn from '@/components/Btn.vue'
 import Input from '@/components/Input.vue'
+import Text from '@/components/Text.vue'
 import Textarea from '@/components/Textarea.vue'
 import FileInput from '@/components/FileInput.vue'
 import { useTaxonomyStore, type TaxonomyNode } from '@/store/taxonomy'
@@ -515,54 +517,54 @@ onMounted(() => {
 <template>
   <List>
     <template v-slot:content>
-      <div class="toolbar">
-        <div class="left">Taxonomy</div>
-        <div class="toolbar-right">
-          <div class="search-wrapper">
-            <Input
-              class="search-input"
-              small
-              placeholder="搜索节点"
-              v-model="searchKeyword"
-              @focus="onSearchFocus"
-              @blur="onSearchBlur"
-            />
-            <div
-              v-if="searchPanelVisible && searchKeyword.trim()"
-              class="search-panel"
-            >
-              <div
-                v-if="searchResults.length"
-                class="search-item"
-                v-for="node in searchResults"
-                :key="node._id"
-                @mousedown.prevent="expandChainOnly(node._id)"
-              >
-                <div class="name">{{ node.title }}</div>
-                <div class="desc" v-if="node.description">{{ node.description }}</div>
-              </div>
-              <div v-else class="search-empty">无结果</div>
-            </div>
-          </div>
-          <Btn v-if="isAdmin" small class="icon-btn" @click="openCreate(null)">+</Btn>
-        </div>
-      </div>
+      <PageHeader>
+        <template #left>
+          <div class="page-title">Taxonomy</div>
+        </template>
+        <template #right>
+          <Btn v-if="isAdmin" small @click="openCreate(null)">添加根节点</Btn>
+        </template>
+      </PageHeader>
 
       <div class="status-card taxonomy-summary-card">
         <div class="summary-line">
           基于
-          <a
+          <Text
+            type="link"
             href="https://zh.wikipedia.org/wiki/%E8%A2%AB%E5%AD%90%E6%A4%8D%E7%89%A9APG_IV%E5%88%86%E9%A1%9E%E6%B3%95"
-            target="_blank"
-            rel="noreferrer"
-          >
-            APG-IV分类法
-          </a>
-          ，可能略有出入。
+          >APG-IV分类法</Text>，可能略有出入。
         </div>
-        <div class="summary-line">已发现64个目中的{{ orderNodeCount }}个，共{{ leafNodeCount }}种植物。</div>
+        <div class="summary-line">
+          已发现<strong class="summary-count">64</strong>个目中的<strong class="summary-count">{{ orderNodeCount }}</strong>个，共<strong class="summary-count">{{ leafNodeCount }}</strong>种植物。
+        </div>
         <div class="summary-line">
           最近更新：{{ latestUpdateSummary.timeText }} {{ latestUpdateSummary.chainText }}
+        </div>
+        <div class="search-wrapper">
+          <Input
+            class="search-input"
+            small
+            placeholder="搜索节点"
+            v-model="searchKeyword"
+            @focus="onSearchFocus"
+            @blur="onSearchBlur"
+          />
+          <div
+            v-if="searchPanelVisible && searchKeyword.trim()"
+            class="search-panel"
+          >
+            <div
+              v-if="searchResults.length"
+              class="search-item"
+              v-for="node in searchResults"
+              :key="node._id"
+              @mousedown.prevent="expandChainOnly(node._id)"
+            >
+              <div class="name">{{ node.title }}</div>
+              <div class="desc" v-if="node.description">{{ node.description }}</div>
+            </div>
+            <div v-else class="search-empty">无结果</div>
+          </div>
         </div>
       </div>
 
@@ -689,7 +691,6 @@ onMounted(() => {
 </template>
 
 <style lang="less" scoped>
-.toolbar,
 .tree,
 .status-card,
 .modal,
@@ -698,28 +699,42 @@ onMounted(() => {
   background-color: var(--card-bg);
 }
 
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.page-title {
+  font-weight: 700;
+}
+
+.status-card {
+  margin-top: 0.5rem;
   padding: 0.5rem;
+  text-align: left;
+}
 
-  .left {
-    font-size: 14px;
-    font-weight: bold;
-  }
+.taxonomy-summary-card {
+  margin-top: 0;
 
-  .toolbar-right {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
+  .summary-line {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.6;
+
+    & + .summary-line {
+      margin-top: 0.25rem;
+    }
+
+    .summary-count {
+      font-weight: 700;
+      color: var(--text);
+    }
   }
 
   .search-wrapper {
     position: relative;
+    margin-top: 0.5rem;
+    width: 100%;
+    max-width: 320px;
 
     .search-input {
-      width: 96px;
+      width: 100%;
     }
 
     .search-panel {
@@ -727,6 +742,9 @@ onMounted(() => {
       top: calc(100% + 0.25rem);
       left: 0;
       width: 100%;
+      box-sizing: border-box;
+      border: 1px solid var(--border-light);
+      box-shadow: var(--reply-shadow);
       z-index: 30;
       max-height: 16rem;
       overflow: auto;
@@ -764,33 +782,6 @@ onMounted(() => {
       }
     }
   }
-}
-
-.status-card {
-  margin-top: 0.5rem;
-  padding: 0.5rem;
-  text-align: left;
-}
-
-.taxonomy-summary-card {
-  .summary-line {
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.6;
-
-    & + .summary-line {
-      margin-top: 0.25rem;
-    }
-  }
-}
-
-.icon-btn {
-  width: 16px !important;
-  min-width: 16px;
-  height: 16px;
-  padding: 0;
-  line-height: 16px;
-  font-size: 12px;
 }
 
 .empty {
