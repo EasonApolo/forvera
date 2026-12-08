@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { MarketChartResult } from 'shared/types/stock'
 
 const props = defineProps<{
@@ -89,10 +89,13 @@ const downColor = '#26a69a'
 // 评论标记：所有评论节点画短竖线刻度；选中（active）评论若设了目标价，
 // 其节点画 当时价→目标价 的纵虚线（样式与目标价横线一致）
 const pad2 = (v: number) => String(v).padStart(2, '0')
+const arrowGradId = (index: number) => `kline-arrow-grad-${chartUid}-${index}`
+const chartUid = Math.random().toString(36).slice(2, 8)
 const commentMarksLayer = computed(() => {
   const empty = {
+    arrows: [] as Array<{ x: number; y1: number; y2: number; lineY2: number; headPoints: string; active: boolean }>,
     verticals: [] as Array<{ x: number; y1: number; y2: number }>,
-    horizontals: [] as Array<{ y: number; kind: 'target' | 'current' }>,
+    horizontals: [] as Array<{ y: number; kind: 'target' | 'current' | 'then' }>,
   }
   const chart = props.chart
   const range = priceRange.value
@@ -104,6 +107,7 @@ const commentMarksLayer = computed(() => {
   const y = (v: number) => yOf(range, v)
   // 坐标钳制在图内，目标价超出量程时线指向边缘
   const clampY = (v: number) => Math.max(0, Math.min(CHART_H, y(v)))
+  const arrows: Array<{ x: number; y1: number; y2: number; lineY2: number; headPoints: string; active: boolean }> = []
   const verticals: Array<{ x: number; y1: number; y2: number }> = []
   // 横线三件套：最新价（灰色实线，常驻）+ active 评论的目标价（主题色虚线）/当时价（橙色虚线）
   const horizontals: Array<{ y: number; kind: 'target' | 'current' | 'then' }> = []
@@ -131,13 +135,20 @@ const commentMarksLayer = computed(() => {
     const close = chart.closes[idx]
     if (close == null) continue
     const x = (idx + 0.5) * slotW
-    if (m.date === props.activeDate && m.targetPrice != null && m.targetPrice > 0) {
-      // 纵线只画选中评论的：当时价格 → 目标价格（缺当时价时退回该节点收盘价）
+    if (m.targetPrice != null && m.targetPrice > 0) {
+      // 在评论那天，用箭头从当时价格指向目标价格
       const startPrice =
         m.currentPrice != null && m.currentPrice > 0 ? m.currentPrice : close
-      verticals.push({ x, y1: clampY(startPrice), y2: clampY(m.targetPrice) })
+      const y1 = clampY(startPrice)
+      const y2 = clampY(m.targetPrice)
+      const dir = y2 <= y1 ? -1 : 1
+      const headLen = (6 / Math.max(1, svgBox.value.h)) * CHART_H
+      const headHalfW = (2.8 / Math.max(1, svgBox.value.w)) * CHART_W
+      const lineY2 = Math.abs(y2 - y1) >= headLen ? y2 - dir * (headLen - 0.5) : y2
+      const headPoints = `${x},${y2} ${x - headHalfW},${y2 - dir * headLen} ${x + headHalfW},${y2 - dir * headLen}`
+      arrows.push({ x, y1, y2, lineY2, headPoints, active: m.date === props.activeDate })
     } else {
-      // 其他评论只画短竖线刻度标记位置
+      // 无目标价时只画短竖线刻度标记位置
       const yc = clampY(close)
       verticals.push({ x, y1: Math.max(0, yc - 6), y2: Math.min(CHART_H, yc + 6) })
     }
@@ -152,7 +163,7 @@ const commentMarksLayer = computed(() => {
       horizontals.push({ y: clampY(activeMark.currentPrice), kind: 'then' })
     }
   }
-  return { verticals, horizontals }
+  return { arrows, verticals, horizontals }
 })
 
 // 底部横轴刻度：
@@ -246,6 +257,30 @@ const yAxisMarks = computed(() => {
 
 // 点击/滑动选中蜡烛（触摸保留纵向滚动）
 const svgRef = ref<SVGSVGElement | null>(null)
+const svgBox = ref({ w: 320, h: 80 })
+let svgObserver: ResizeObserver | null = null
+
+const updateSvgBox = () => {
+  const el = svgRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  if (rect.width > 0 && rect.height > 0) {
+    svgBox.value = { w: rect.width, h: rect.height }
+  }
+}
+
+onMounted(() => {
+  updateSvgBox()
+  if (typeof ResizeObserver !== 'undefined' && svgRef.value) {
+    svgObserver = new ResizeObserver(updateSvgBox)
+    svgObserver.observe(svgRef.value)
+  }
+})
+
+onUnmounted(() => {
+  svgObserver?.disconnect()
+  svgObserver = null
+})
 const dragging = ref(false)
 // 竖线常驻：选中的蜡烛下标，数据到达/切换后默认最右边一根，抬起不清除
 const selectedIndex = ref<number | null>(null)
@@ -416,6 +451,37 @@ const tooltipStyle = computed(() => {
         :stroke-dasharray="h.kind === 'current' ? undefined : '3 3'"
         :opacity="h.kind === 'current' ? 0.55 : 0.5"
       />
+      <defs>
+        <linearGradient
+          v-for="(a, i) in commentMarksLayer.arrows"
+          :id="arrowGradId(i)"
+          :key="`comment-arrow-grad-${i}`"
+          gradientUnits="userSpaceOnUse"
+          :x1="a.x"
+          :y1="a.y1"
+          :x2="a.x"
+          :y2="a.y2"
+        >
+          <stop offset="0%" stop-color="#fa8c16" />
+          <stop offset="100%" stop-color="var(--primary-color)" />
+        </linearGradient>
+      </defs>
+      <g
+        v-for="(a, i) in commentMarksLayer.arrows"
+        :key="`comment-arrow-${i}`"
+        :opacity="a.active ? 0.5 : 0.35"
+      >
+        <line
+          :x1="a.x"
+          :x2="a.x"
+          :y1="a.y1"
+          :y2="a.lineY2"
+          :stroke="`url(#${arrowGradId(i)})`"
+          stroke-width="1"
+          vector-effect="non-scaling-stroke"
+        />
+        <polygon :points="a.headPoints" fill="var(--primary-color)" />
+      </g>
       <line
         v-for="(v, i) in commentMarksLayer.verticals"
         :key="`comment-v-${i}`"

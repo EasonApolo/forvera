@@ -5,7 +5,6 @@ import Btn from './Btn.vue'
 import CircleBtn from './CircleBtn.vue'
 import Modal from './Modal.vue'
 import Input from './Input.vue'
-import Textarea from './Textarea.vue'
 import KlineChart from './KlineChart.vue'
 import { request } from '../utils/request'
 import { formatDate, progressPercent, type ProgressMethod } from '../utils/common'
@@ -233,13 +232,12 @@ watch(
 // comments
 const comments = ref<StockComment[]>([])
 const showCommentModal = ref(false)
-const commentInput = ref('')
 const targetPriceInput = ref('')
 const commentLoading = ref(false)
 
-// 解析期望价格：空或非正数视为无
+// 解析期望价格：空或非正数视为无（空即移除评论）
 const parseTargetPrice = (): number | null => {
-  const raw = targetPriceInput.value.trim()
+  const raw = String(targetPriceInput.value ?? '').trim()
   if (!raw) return null
   const value = Number(raw)
   return Number.isFinite(value) && value > 0 ? value : null
@@ -253,102 +251,51 @@ const loadComments = async () => {
   }
 }
 
+// 弹窗里展示的评论日期：使用 K 线选中日期（缺省最后一个交易日）
+const activeModalDate = ref('')
+const commentModalDate = computed(() => activeModalDate.value || selectedTradeDate.value || defaultCommentDate.value)
+
+const findCommentForDate = (date: string) => {
+  if (!date) return undefined
+  if (currentTab.value === '10y') {
+    const ym = date.slice(0, 7)
+    return comments.value.find(c => commentDate(c).slice(0, 7) === ym)
+  }
+  if (currentTab.value === '1y') {
+    const tsList = currentChart.value?.timestamps ?? []
+    const candleDates = tsList.map(ts => (ts != null ? formatDate(String(ts)).slice(0, 10) : ''))
+    const idx = candleDates.indexOf(date)
+    const prevDate = idx > 0 ? candleDates[idx - 1] : ''
+    return comments.value.find(c => {
+      const cd = commentDate(c)
+      return cd <= date && (!prevDate || cd > prevDate)
+    })
+  }
+  return comments.value.find(c => commentDate(c) === date)
+}
+
+// 评论的「当时价格」：优先保留已有评论的当时价，否则取该日期的收盘价（拿不到退回现价）
+const modalThenPrice = computed(() => {
+  const existing = findCommentForDate(commentModalDate.value)
+  if (existing?.currentPrice != null) return existing.currentPrice
+  return priceAtDate(commentModalDate.value) ?? lastPrice.value
+})
+
 const openCommentModal = () => {
   if (!userStore.isLogin) {
     toastStore.showToast({ content: '登录后才能评论', type: '!' })
     return
   }
-  editingCommentId.value = null
-  editingCommentDate.value = ''
-  commentInput.value = ''
-  targetPriceInput.value = ''
-  selectedTags.value = []
-  showCommentModal.value = true
-}
-
-// 浏览评论弹窗里的“当前价格”：打开弹窗时定格实时价，不随后续行情刷新
-const modalPriceSnapshot = ref<number | null>(null)
-
-// 浏览评论弹窗：点击卡片上的评论打开，可左右切换历史评论
-const showBrowseModal = ref(false)
-const browseIndex = ref(0)
-// comments 按时间倒序，0 为最新
-const browseComment = computed(() => comments.value[browseIndex.value] ?? null)
-const canBrowseNewer = computed(() => browseIndex.value > 0)
-const canBrowseOlder = computed(() => browseIndex.value < comments.value.length - 1)
-
-const openBrowseModal = () => {
-  if (!displayedComment.value) return
-  // 打开时定位到卡片上正在显示的那条评论，而不是永远最新一条
-  const index = comments.value.indexOf(displayedComment.value)
-  browseIndex.value = index >= 0 ? index : 0
-  modalPriceSnapshot.value = lastPrice.value
-  showBrowseModal.value = true
-}
-const browseNewer = () => {
-  if (canBrowseNewer.value) browseIndex.value--
-}
-const browseOlder = () => {
-  if (canBrowseOlder.value) browseIndex.value++
-}
-
-// 编辑评论（复用添加弹窗，标题区分；更新不影响显示时间）
-const editingCommentId = ref<string | null>(null)
-// 编辑中的评论原日期（添加模式为空，展示选中K线日期）
-const editingCommentDate = ref('')
-const commentModalTitle = computed(() => (editingCommentId.value ? '编辑评论' : '添加评论'))
-// 弹窗里展示的评论日期：编辑用原日期，添加用 K 线选中日期（缺省最后一个交易日）
-const commentModalDate = computed(
-  () => editingCommentDate.value || selectedTradeDate.value || defaultCommentDate.value
-)
-
-// 评论的「当时价格」：编辑用该评论已存的价格；添加用选中日期的收盘价（拿不到退回现价）
-const modalThenPrice = computed(() => {
-  if (editingCommentId.value) {
-    return comments.value.find(c => c._id === editingCommentId.value)?.currentPrice ?? null
-  }
-  return priceAtDate(commentModalDate.value) ?? lastPrice.value
-})
-
-const openEditComment = () => {
-  if (!userStore.isLogin) {
-    toastStore.showToast({ content: '登录后才能编辑', type: '!' })
-    return
-  }
-  const comment = browseComment.value
-  if (!comment?._id) return
-  editingCommentId.value = comment._id
-  editingCommentDate.value = commentDate(comment)
-  commentInput.value = comment.content
-  targetPriceInput.value = comment.targetPrice != null ? String(comment.targetPrice) : ''
+  const baseDate = selectedTradeDate.value || defaultCommentDate.value
+  const existing = findCommentForDate(baseDate)
+  activeModalDate.value = existing ? commentDate(existing) : baseDate
+  targetPriceInput.value = existing?.targetPrice != null ? String(existing.targetPrice) : ''
   // 已在设置里删除的 tag 视为遗失，只选中仍然存在的
-  selectedTags.value = (comment.tags ?? []).filter(t => availableTags.value.includes(t))
-  showBrowseModal.value = false
+  selectedTags.value = (existing?.tags ?? []).filter(t => availableTags.value.includes(t))
   showCommentModal.value = true
 }
 
-const deleteBrowseComment = async () => {
-  if (!userStore.isLogin) {
-    toastStore.showToast({ content: '登录后才能删除', type: '!' })
-    return
-  }
-  const comment = browseComment.value
-  if (!comment?._id) return
-  if (!confirm('确定删除这条评论吗？')) return
-  try {
-    await request(`market/comments/${comment._id}`, 'delete')
-    comments.value.splice(browseIndex.value, 1)
-    if (browseIndex.value > comments.value.length - 1) {
-      browseIndex.value = Math.max(0, comments.value.length - 1)
-    }
-    if (!comments.value.length) showBrowseModal.value = false
-    toastStore.showToast({ content: '已删除', type: 'OK' })
-  } catch (e) {
-    toastStore.showToast({ content: '删除失败', type: 'ERR' })
-  }
-}
-
-// tags：候选标签来自用户设置（设置里可管理），默认四个；编辑时已被设置删除的 tag 视为遗失，不再选中
+// tags：候选标签来自用户设置（设置里可管理），默认四个
 const DEFAULT_TAGS = ['看涨', '看跌', '长期', '短期']
 const availableTags = computed(() => {
   const tags = userStore.userInfo.settings.stock?.tags
@@ -365,45 +312,36 @@ const toggleTag = (tag: string) => {
 }
 
 const submitComment = async () => {
-  const content = commentInput.value.trim()
-  if (!content) {
-    toastStore.showToast({ content: '评论内容不能为空', type: '!' })
-    return
-  }
   commentLoading.value = true
   const targetPrice = parseTargetPrice()
+  const targetDate = commentModalDate.value
   try {
-    if (editingCommentId.value) {
-      const updated: StockComment = await request(
-        `market/comments/${editingCommentId.value}`,
-        'patch',
-        { content, tags: selectedTags.value, targetPrice }
-      )
-      // 只更新内容、标签和期望价格，created_time 不变，顺序不变
-      const index = comments.value.findIndex(c => c._id === editingCommentId.value)
-      if (index >= 0) comments.value[index] = updated
-      toastStore.showToast({ content: '已更新', type: 'OK' })
+    const res: StockComment | { deleted: boolean; date: string } = await request('market/comments', 'POST', {
+      symbol: props.symbol,
+      content: '',
+      tags: selectedTags.value,
+      date: targetDate || undefined,
+      targetPrice,
+      currentPrice: modalThenPrice.value ?? undefined,
+    })
+    if (targetPrice == null || ('deleted' in res && res.deleted)) {
+      comments.value = comments.value.filter(c => commentDate(c) !== targetDate)
+      toastStore.showToast({ content: '已移除评论', type: 'OK' })
     } else {
-      const comment: StockComment = await request('market/comments', 'POST', {
-        symbol: props.symbol,
-        content,
-        tags: selectedTags.value,
-        date: selectedTradeDate.value || defaultCommentDate.value || undefined,
-        targetPrice,
-        // 当时价格 = 评论日期的收盘价（不再是提交时的实时价）
-        currentPrice: modalThenPrice.value ?? undefined,
-      })
-      // 按评论时间（倒序）插入到正确位置：评论日期可能是历史日期，直接 unshift 会打乱时间序
-      const createdTime = new Date(comment.created_time).getTime()
-      const insertAt = comments.value.findIndex(
-        c => new Date(c.created_time).getTime() < createdTime
-      )
-      if (insertAt < 0) comments.value.push(comment)
-      else comments.value.splice(insertAt, 0, comment)
-      toastStore.showToast({ content: '评论成功', type: 'OK' })
+      const saved = res as StockComment
+      const existingIndex = comments.value.findIndex(c => commentDate(c) === targetDate)
+      if (existingIndex >= 0) {
+        comments.value[existingIndex] = saved
+      } else {
+        const createdTime = new Date(saved.created_time).getTime()
+        const insertAt = comments.value.findIndex(
+          c => new Date(c.created_time).getTime() < createdTime
+        )
+        if (insertAt < 0) comments.value.push(saved)
+        else comments.value.splice(insertAt, 0, saved)
+      }
+      toastStore.showToast({ content: '已保存', type: 'OK' })
     }
-    editingCommentId.value = null
-    editingCommentDate.value = ''
     showCommentModal.value = false
   } catch (e) {
     toastStore.showToast({ content: '操作失败', type: 'ERR' })
@@ -519,12 +457,6 @@ onUnmounted(() => {
           />
         </div>
       </div>
-      <div v-if="displayedComment" class="stock-comments clickable" @click="openBrowseModal">
-        <div :style="{ height: chartHeight + 'px' }">
-          <div class="comment-time">{{ commentDate(displayedComment) }}</div>
-          <div class="comment-text">{{ displayedComment.content }}</div>
-        </div>
-      </div>
     </div>
     <div class="stock-footer">
       <div class="chart-tabs">
@@ -548,23 +480,23 @@ onUnmounted(() => {
     <Modal
       :show="showCommentModal"
       @update:show="showCommentModal = $event"
-      :title="commentModalTitle"
-      confirm-text="发送"
+      title="评论"
+      confirm-text="保存"
       :confirm-loading="commentLoading"
       @confirm="submitComment"
-      @cancel="
-        () => {
-          showCommentModal = false
-          editingCommentId = null
-          editingCommentDate = ''
-        }
-      "
+      @cancel="showCommentModal = false"
     >
       <div v-if="commentModalDate" class="comment-modal-date">日期：{{ commentModalDate }}</div>
-      <Textarea v-model="commentInput" :rows="10" placeholder="输入评论内容" />
       <div class="target-price-row">
-        <span class="target-price-label">期望价格</span>
-        <Input v-model="targetPriceInput" placeholder="选填，画在 K 线图上" />
+        <span class="target-price-label">目标价格</span>
+        <Input
+          v-model="targetPriceInput"
+          type="number"
+          step="0.01"
+          min="0"
+          :allow-clear="true"
+          placeholder="留空则移除评论"
+        />
         <span v-if="modalThenPrice != null" class="snapshot-price"
           >当时 {{ modalThenPrice.toFixed(2) }}</span
         >
@@ -578,56 +510,6 @@ onUnmounted(() => {
           @click="toggleTag(tag)"
           >{{ tag }}</Btn
         >
-      </div>
-    </Modal>
-
-    <Modal
-      :show="showBrowseModal"
-      @update:show="showBrowseModal = $event"
-      title="评论"
-      :hide-footer="true"
-    >
-      <template v-if="browseComment">
-        <div class="browse-time">{{ commentDate(browseComment) }}</div>
-        <div class="browse-content">{{ browseComment.content }}</div>
-        <div v-if="completionText(browseComment)" class="browse-completion">
-          {{ completionText(browseComment) }}
-        </div>
-        <div class="browse-tags">
-          <Btn
-            v-for="tag in browseComment.tags"
-            :key="tag"
-            small
-            :type="selectedTags.includes(tag) ? 'primary' : undefined"
-          >
-            {{ tag }}
-          </Btn>
-        </div>
-      </template>
-      <div class="browse-nav">
-        <CircleBtn
-          icon="chevron-left"
-          :size="20"
-          :font-size="12"
-          :class="{ disabled: !canBrowseOlder }"
-          aria-label="上一条"
-          @click="browseOlder"
-        ></CircleBtn>
-        <span class="browse-counter">
-          {{ comments.length ? `${comments.length - browseIndex}/${comments.length}` : '0/0' }}
-        </span>
-        <CircleBtn
-          icon="chevron-right"
-          :size="20"
-          :font-size="12"
-          :class="{ disabled: !canBrowseNewer }"
-          aria-label="下一条"
-          @click="browseNewer"
-        ></CircleBtn>
-      </div>
-      <div v-if="userStore.isAdmin" class="browse-actions">
-        <Btn size="small" @click="openEditComment">编辑</Btn>
-        <Btn size="small" @click="deleteBrowseComment">删除</Btn>
       </div>
     </Modal>
   </Card>

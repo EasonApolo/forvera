@@ -148,6 +148,17 @@ const onClickClear = () => {
     transition: background-color 9999s ease-out 0s;
   }
 
+  &[type='number'] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+
+    &::-webkit-outer-spin-button,
+    &::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+  }
+
   &.has-clear {
     padding-right: 2rem;
   }

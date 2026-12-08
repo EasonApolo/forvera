@@ -287,7 +287,7 @@ export class StockCommentService {
     private readonly commentModel: Model<StockCommentDocument>,
   ) {}
 
-  /** date 为 K 线选中日期（YYYY-MM-DD），作为评论时间；缺省用当前时间 */
+  /** 同一标的一天只保留一条评论；目标价为空则移除当天评论，否则覆盖当天评论 */
   async addComment(
     symbol: string,
     content: string,
@@ -298,25 +298,57 @@ export class StockCommentService {
   ) {
     const normalized = symbol.trim()
     const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date || '')
+    const now = new Date()
+    const pad2 = (n: number) => String(n).padStart(2, '0')
+    const targetDate = validDate
+      ? (date as string)
+      : `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`
+    const dayStart = new Date(`${targetDate}T00:00:00`)
+    const dayEnd = new Date(`${targetDate}T23:59:59.999`)
+
     const validTarget =
       typeof targetPrice === 'number' && Number.isFinite(targetPrice) && targetPrice > 0
         ? Math.round(targetPrice * 10000) / 10000
         : null
+
+    if (validTarget == null) {
+      await this.commentModel
+        .deleteMany({
+          symbol: normalized,
+          created_time: { $gte: dayStart, $lte: dayEnd },
+        })
+        .exec()
+      return { deleted: true, date: targetDate }
+    }
+
     const validCurrent =
       typeof currentPrice === 'number' && Number.isFinite(currentPrice) && currentPrice > 0
         ? Math.round(currentPrice * 10000) / 10000
         : null
-    return new this.commentModel({
-      symbol: normalized,
-      content,
-      tags: tags
-        .map(tag => tag.trim())
-        .filter(Boolean)
-        .slice(0, 5),
-      targetPrice: validTarget,
-      currentPrice: validCurrent,
-      created_time: validDate ? new Date(`${date}T00:00:00`) : new Date(),
-    }).save()
+    const cleanTags = tags
+      .map(tag => tag.trim())
+      .filter(Boolean)
+      .slice(0, 5)
+
+    return this.commentModel
+      .findOneAndUpdate(
+        {
+          symbol: normalized,
+          created_time: { $gte: dayStart, $lte: dayEnd },
+        },
+        {
+          $set: {
+            symbol: normalized,
+            content,
+            tags: cleanTags,
+            targetPrice: validTarget,
+            currentPrice: validCurrent,
+            created_time: dayStart,
+          },
+        },
+        { upsert: true, new: true },
+      )
+      .exec()
   }
 
   async getComments(symbol: string): Promise<StockComment[]> {
@@ -534,9 +566,6 @@ export class MarketController {
   @Post('comments')
   async addComment(@Body() body: AddStockCommentDTO) {
     const content = (body.content || '').trim()
-    if (!content) {
-      throw new BadRequestException('评论内容不能为空')
-    }
     return this.commentService.addComment(
       body.symbol,
       content,
@@ -553,9 +582,6 @@ export class MarketController {
     @Body() body: { content?: string; tags?: string[]; targetPrice?: number | null },
   ) {
     const content = (body.content || '').trim()
-    if (!content) {
-      throw new BadRequestException('评论内容不能为空')
-    }
     return this.commentService.updateComment(id, content, body.tags || [], body.targetPrice)
   }
 

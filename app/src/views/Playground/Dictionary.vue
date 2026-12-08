@@ -8,6 +8,7 @@ import Textarea from '@/components/Textarea.vue'
 import Btn from '@/components/Btn.vue'
 import AiStream from '@/components/AiStream.vue'
 import GreyText from '@/components/GreyText.vue'
+import Text from '@/components/Text.vue'
 import { request } from '@/utils/request'
 import { fixMojibake } from '@/utils/common'
 import { ip } from '@/config'
@@ -1009,7 +1010,7 @@ onUnmounted(() => {
     :blur-backdrop="false"
   >
     <div v-if="searchWord.trim()" class="search-results">
-      <div class="empty-text" v-if="searchResults.length === 0">no result</div>
+      <Text type="empty" v-if="searchResults.length === 0">no result</Text>
       <div
         v-for="item in searchResults"
         :key="item._id || item.word"
@@ -1338,12 +1339,6 @@ onUnmounted(() => {
   gap: 0.45rem;
   max-height: 45vh;
   overflow-y: auto;
-  margin-bottom: 0.5rem;
-  .empty-text {
-    text-align: left;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
   .item {
     width: 100%;
     box-sizing: border-box;

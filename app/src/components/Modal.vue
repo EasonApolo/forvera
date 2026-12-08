@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import Btn from './Btn.vue'
 import { useVisualViewport } from '../utils/useVisualViewport'
 
-const { maskStyle: viewportMaskStyle, keyboardOpen } = useVisualViewport()
+const { maskStyle: viewportMaskStyle } = useVisualViewport()
 
 const props = withDefaults(
   defineProps<{
@@ -42,7 +42,7 @@ const emit = defineEmits<{
 const maskClass = computed(() => ({
   'placement-bottom': props.placement === 'bottom',
   'placement-center': props.placement === 'center',
-  'padding-bottom': props.paddingBottom && props.placement === 'bottom' && !keyboardOpen.value,
+  'padding-bottom': props.paddingBottom && props.placement === 'bottom',
   'no-backdrop-blur': !props.blurBackdrop,
 }))
 
@@ -52,6 +52,7 @@ const close = () => {
 
 const handleCancel = () => {
   emit('cancel')
+  emit('update:show', false)
 }
 
 const handleConfirm = () => {
@@ -86,6 +87,7 @@ const handleConfirm = () => {
   display: flex;
   justify-content: center;
   padding: 8px;
+  box-sizing: border-box;
   background: rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(2px);
 

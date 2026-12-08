@@ -5,6 +5,9 @@ import { ValidateObjectId } from 'src/shared/validate-object-id.pipes';
 import { Public } from '../guards/jwt-auth.guard';
 import { UserSchema } from 'src/modules/user.module';
 
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const PinyinMatch = require('pinyin-match');
+
 type DietUnit = 'g' | 'ml' | 'u';
 
 export interface DietRecordItem extends Document {
@@ -239,12 +242,13 @@ export class DietService {
           .find({ day_key: { $gte: dayKeyStart, $lt: dayKeyEnd } })
           .sort({ day_key: 1 })
           .exec(),
-        // 全量记录按 food_name 去重取最近一条（不受当前查看的月份窗口限制），搜索与最近添加都从这里出
+        // 最近 10 个去重食物，不再全量下发全部食物列表
         this.recordModel.aggregate([
           { $match: {} },
           { $sort: { recorded_time: -1, created_time: -1 } },
           { $group: { _id: '$food_name', record: { $first: '$$ROOT' } } },
           { $sort: { 'record.recorded_time': -1, 'record.created_time': -1 } },
+          { $limit: 10 },
         ]),
         this.weightModel
           .find({ day_key: { $gte: dayKeyStart, $lt: dayKeyEnd } })
@@ -261,24 +265,11 @@ export class DietService {
         ...(weightAfter ? [weightAfter] : []),
       ];
 
-      const foods = latestRecords.map(({ record: r }) => ({
-        _id: r._id,
-        name: r.food_name,
-        unit: r.unit,
-        calories_per_unit: r.calories_per_unit,
-        calories_unit: r.calories_unit || 'kCal',
-        calories_multiplier: r.calories_multiplier,
-        amount: r.amount,
-        quantity: r.quantity ?? 1,
-        last_used_time: r.recorded_time,
-        updated_time: r.updated_time,
-      }));
-      const recentFoods = foods.slice(0, 5);
+      const recentFoods = latestRecords.map(({ record: r }) => this.mapFoodEntry(r));
 
       const statsMap = new Map(dailyStats.map((item) => [item.day_key, item]));
       return {
         config,
-        foods,
         weights,
         recentFoods,
         records,
@@ -294,7 +285,6 @@ export class DietService {
       };
       return {
         config: fallbackConfig,
-        foods: [],
         recentFoods: [],
         records: [],
         weights: [],
@@ -304,6 +294,51 @@ export class DietService {
         weightChangeLabel: '',
       };
     }
+  }
+
+  private mapFoodEntry(r: any) {
+    return {
+      _id: r._id,
+      name: r.food_name,
+      unit: r.unit,
+      calories_per_unit: r.calories_per_unit,
+      calories_unit: r.calories_unit || 'kCal',
+      calories_multiplier: r.calories_multiplier,
+      amount: r.amount,
+      quantity: r.quantity ?? 1,
+      last_used_time: r.recorded_time,
+      updated_time: r.updated_time,
+    };
+  }
+
+  async searchFoods(keyword?: string, limit = 10) {
+    const q = `${keyword || ''}`.trim();
+    if (!q) return { items: [] };
+
+    const safeLimit = Math.min(30, Math.max(1, Number(limit) || 10));
+    const qLower = q.toLowerCase();
+    const cleanQ = q.replace(/['\s]+/g, '');
+
+    const latestRecords = await this.recordModel.aggregate([
+      { $match: {} },
+      { $sort: { recorded_time: -1, created_time: -1 } },
+      { $group: { _id: '$food_name', record: { $first: '$$ROOT' } } },
+      { $sort: { 'record.recorded_time': -1, 'record.created_time': -1 } },
+    ]);
+
+    const items = [];
+    for (const { record: r } of latestRecords) {
+      const name = `${r.food_name || ''}`;
+      const matched =
+        name.toLowerCase().includes(qLower) ||
+        (cleanQ ? Boolean(PinyinMatch.match(name, cleanQ) || PinyinMatch.match(name, q)) : false);
+      if (matched) {
+        items.push(this.mapFoodEntry(r));
+        if (items.length >= safeLimit) break;
+      }
+    }
+
+    return { items };
   }
 
   async createRecord(dto: CreateDietRecordDto) {
@@ -451,6 +486,12 @@ export class DietController {
   @Get('summary')
   async summary(@Query('month') month?: string, @Query('year') year?: string) {
     return await this.dietService.getSummary(month, year);
+  }
+
+  @Public()
+  @Get('foods/search')
+  async searchFoods(@Query('q') q?: string, @Query('limit') limit?: string) {
+    return await this.dietService.searchFoods(q, Number(limit) || 10);
   }
 
   @Public()

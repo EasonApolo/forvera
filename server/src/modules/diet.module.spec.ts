@@ -39,15 +39,32 @@ describe('DietService food suggestions', () => {
     const recent = await service.getSummary();
     const january = await service.getSummary('2025-01');
 
-    expect(recent.foods.map((food) => food.name)).toEqual(['丰盛的饭', '老食物']);
-    expect(recent.foods[0]).toMatchObject({ amount: 150, quantity: 2 });
-    expect(recent.foods[0].calories_unit).toBe('%'); // 再次添加时按当时选的单位回填
-    expect(recent.foods[1].calories_unit).toBe('kCal'); // 旧记录缺单位时兜底为 kCal
-    expect(recent.recentFoods).toEqual(recent.foods.slice(0, 5));
-    expect(january.foods).toEqual(recent.foods);
+    expect((recent as any).foods).toBeUndefined();
+    expect(recent.recentFoods.map((food) => food.name)).toEqual(['丰盛的饭', '老食物']);
+    expect(recent.recentFoods[0]).toMatchObject({ amount: 150, quantity: 2 });
+    expect(recent.recentFoods[0].calories_unit).toBe('%'); // 再次添加时按当时选的单位回填
+    expect(recent.recentFoods[1].calories_unit).toBe('kCal'); // 旧记录缺单位时兜底为 kCal
+    expect(january.recentFoods).toEqual(recent.recentFoods);
     expect(recordsFind).toHaveBeenCalledWith(expect.objectContaining({ recorded_time: expect.any(Object) }));
-    // 不再按 creator 过滤
+    // 不再按 creator 过滤，且限制最近 10 个
     expect(aggregate.mock.calls[0][0][0].$match).toEqual({});
+    expect(aggregate.mock.calls[0][0]).toContainEqual({ $limit: 10 });
+  });
+
+  it('searches foods dynamically with pinyin and IME apostrophes', async () => {
+    const aggregate = jest.fn().mockResolvedValue([
+      { _id: '炸鸡排', record: { _id: '1', food_name: '炸鸡排', unit: 'g', calories_per_unit: 250, amount: 100 } },
+      { _id: '牛奶', record: { _id: '2', food_name: '牛奶', unit: 'ml', calories_per_unit: 60, amount: 250 } },
+    ]);
+    const service = new DietService(
+      {} as any,
+      { aggregate } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const res = await service.searchFoods("ji'p", 10);
+    expect(res.items.map((item) => item.name)).toEqual(['炸鸡排']);
   });
 
   it('saves records with amount and quantity without creator', async () => {

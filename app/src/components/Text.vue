@@ -1,7 +1,7 @@
 <script setup lang="ts">
 withDefaults(
   defineProps<{
-    type?: 'default' | 'secondary' | 'muted' | 'link' | 'primary' | 'danger'
+    type?: 'default' | 'secondary' | 'muted' | 'link' | 'primary' | 'danger' | 'empty'
     href?: string
     target?: string
     rel?: string
@@ -48,6 +48,15 @@ withDefaults(
 
   &--danger {
     color: #ff4d4f;
+  }
+
+  &--empty {
+    display: block;
+    text-align: left;
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 0.25rem 0.1rem;
+    color: var(--text-muted);
   }
 
   &--link {

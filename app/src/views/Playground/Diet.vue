@@ -8,8 +8,10 @@ import Card from '@/components/Card.vue'
 import Btn from '@/components/Btn.vue'
 import CircleBtn from '@/components/CircleBtn.vue'
 import Input from '@/components/Input.vue'
+import Text from '@/components/Text.vue'
 import StepperFilter from '@/components/StepperFilter.vue'
 import { request } from '@/utils/request'
+import { debounce } from '@/utils/common'
 import { useVisualViewport } from '@/utils/useVisualViewport'
 
 const { maskStyle: viewportMaskStyle } = useVisualViewport()
@@ -53,7 +55,6 @@ type DietDay = {
 }
 
 type DietSummary = {
-  foods: DietFood[]
   recentFoods: DietFood[]
   records: DietRecord[]
   dailyStats: Array<{ day_key: string; total_calories: number; record_count: number }>
@@ -71,7 +72,6 @@ const { userInfo } = storeToRefs(userStore)
 const loading = ref(true)
 const selectedDayKey = ref(currentDayKey())
 const summary = ref<DietSummary>({
-  foods: [],
   recentFoods: [],
   records: [],
   dailyStats: [],
@@ -256,14 +256,58 @@ const thresholdBottom = computed(() => toBottomPercent(Math.max(dietConfig.value
 // 每日代谢线位置（与标准线同一纵轴）
 const metabolismBottom = computed(() => toBottomPercent(Math.max(dietConfig.value.dailyMetabolism, 1)))
 
-const recentFoods = computed(() => summary.value.recentFoods.slice(0, 5))
+const recentFoods = computed(() => summary.value.recentFoods.slice(0, 10))
+const searchedFoods = ref<DietFood[]>([])
+let searchEpoch = 0
+
+const loadSearchFoods = async (keyword: string) => {
+  const q = keyword.trim()
+  const epoch = ++searchEpoch
+  if (!q) {
+    searchedFoods.value = []
+    return
+  }
+  try {
+    const res = await request('diet/foods/search', 'get', { q, limit: 10 }, { withCredentials: false })
+    if (epoch !== searchEpoch) return
+    const items = Array.isArray(res?.items) ? (res.items as DietFood[]) : []
+    searchedFoods.value = items.map(food => ({ ...food, unit: displayUnit(food.unit) as DietUnit }))
+  } catch {
+    if (epoch === searchEpoch) {
+      searchedFoods.value = []
+    }
+  }
+}
+
+const debouncedSearchFoods = debounce((keyword: string) => {
+  void loadSearchFoods(keyword)
+}, 220)
+
+watch(
+  () => recordModal.query,
+  (val) => {
+    const q = `${val || ''}`.trim()
+    if (!q) {
+      searchEpoch += 1
+      searchedFoods.value = []
+      return
+    }
+    debouncedSearchFoods(q)
+  },
+)
+
 const searchFoods = computed(() => {
-  const keyword = recordModal.query.trim().toLowerCase()
-  const source = keyword ? summary.value.foods.filter(food => food.name.toLowerCase().includes(keyword)) : summary.value.recentFoods
-  return source.slice(0, 10)
+  const keyword = recordModal.query.trim()
+  return keyword ? searchedFoods.value : recentFoods.value
 })
 
-const selectedFood = computed(() => summary.value.foods.find(food => food.name === recordModal.name.trim()) || null)
+const selectedFood = computed(() => {
+  const name = recordModal.name.trim()
+  if (!name) return null
+  return searchedFoods.value.find(food => food.name === name)
+    || summary.value.recentFoods.find(food => food.name === name)
+    || null
+})
 const amountUnitOption = 'u'
 
 const displayUnit = (unit?: string) => (unit === 'g/ml' ? 'u' : (unit === 'u' ? 'u' : (unit as DietUnit) || 'u'))
@@ -506,7 +550,6 @@ const loadSummary = async () => {
       : (selectedMonth.value ? { month: selectedMonth.value } : {})
     const data = await request('diet/summary', 'GET', params)
     const normalizedSummary = data as DietSummary
-    normalizedSummary.foods = normalizedSummary.foods.map(food => ({ ...food, unit: displayUnit(food.unit) as DietUnit }))
     normalizedSummary.recentFoods = normalizedSummary.recentFoods.map(food => ({ ...food, unit: displayUnit(food.unit) as DietUnit }))
     normalizedSummary.records = normalizedSummary.records.map(record => ({ ...record, unit: displayUnit(record.unit) as DietUnit }))
     summary.value = normalizedSummary
@@ -523,6 +566,8 @@ const loadSummary = async () => {
 }
 
 const resetRecordModal = () => {
+  searchEpoch += 1
+  searchedFoods.value = []
   recordModal.stage = 1
   recordModal.query = ''
   recordModal.name = ''
@@ -586,7 +631,7 @@ const applyFood = (food: DietFood) => {
 const confirmFood = () => {
   const name = recordModal.query.trim()
   if (!name) return
-  const existing = summary.value.foods.find(food => food.name === name)
+  const existing = searchedFoods.value.find(food => food.name === name)
     || summary.value.recentFoods.find(food => food.name === name)
   if (existing) {
     applyFood(existing)
@@ -1088,7 +1133,7 @@ onMounted(async () => {
                   <div class="chooser-meta">{{ formatCaloriesPer100(food) }}</div>
                 </div>
               </div>
-              <div v-if="!searchFoods.length" class="chooser-empty">暂无可选食物</div>
+              <Text v-if="!searchFoods.length" type="empty">暂无可选食物</Text>
             </div>
 
             <div class="search-row">
@@ -1632,10 +1677,6 @@ onMounted(async () => {
 
 .empty-state {
   margin-top: 0.75rem;
-}
-
-.chooser-empty,
-.empty-state {
   color: var(--text-secondary);
   font-size: 13px;
   text-align: left;
