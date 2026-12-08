@@ -23,7 +23,7 @@ const props = withDefaults(
 onMounted(() => {
   if (props.autofocus) {
     nextTick(() => {
-      textareaRef.value?.focus({ preventScroll: true })
+      textareaRef.value?.focus()
     })
   }
 })

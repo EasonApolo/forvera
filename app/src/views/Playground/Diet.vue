@@ -10,6 +10,9 @@ import CircleBtn from '@/components/CircleBtn.vue'
 import Input from '@/components/Input.vue'
 import StepperFilter from '@/components/StepperFilter.vue'
 import { request } from '@/utils/request'
+import { useVisualViewport } from '@/utils/useVisualViewport'
+
+const { maskStyle: viewportMaskStyle } = useVisualViewport()
 import { useUserStore } from '@/store/user'
 import { useToastStore } from '@/store/toast'
 
@@ -1070,7 +1073,7 @@ onMounted(async () => {
         <div v-else class="empty-state">这一天还没有记录。</div>
       </Card>
 
-      <div v-if="recordModal.show" class="modal-mask">
+      <div v-if="recordModal.show" class="modal-mask" :style="viewportMaskStyle">
         <Card class="modal">
           <div class="modal-head">
             <div class="modal-title">记录热量</div>
@@ -1090,7 +1093,7 @@ onMounted(async () => {
 
             <div class="search-row">
               <div class="search-input-wrap">
-                <Input v-model="recordModal.query" placeholder="输入食物名称" autofocus @enter="confirmFood" />
+                <Input v-model="recordModal.query" placeholder="输入食物名称" @enter="confirmFood" />
               </div>
               <Btn class="search-confirm" type="primary" @click="confirmFood">下一步</Btn>
             </div>
@@ -1107,7 +1110,7 @@ onMounted(async () => {
               </div>
               <div class="selected-food-qty">
                 <span class="selected-food-qty-label">数量</span>
-                <Input class="quantity-input" v-model="recordModal.quantityValue" type="number" min="1" step="1" :placeholder="recordModal.quantityPlaceholder || '1'" />
+                <Input class="quantity-input" v-model="recordModal.quantityValue" type="number" min="1" step="1" :allow-clear="false" :placeholder="recordModal.quantityPlaceholder || '1'" />
               </div>
             </div>
 
@@ -1116,7 +1119,6 @@ onMounted(async () => {
               <div class="field-row">
                 <div class="search-input-wrap">
                   <Input class="value-input" v-model="recordModal.caloriesValue" type="number" step="0.1" :placeholder="recordModal.caloriesPlaceholder || recordModal.caloriesUnit" />
-                  <CircleBtn v-if="recordModal.caloriesValue" class="search-clear-btn" icon="close" :size="18" :font-size="11" aria-label="清除" @click="recordModal.caloriesValue = ''" />
                 </div>
                 <StepperFilter
                   :value="recordModal.caloriesUnit"
@@ -1128,7 +1130,7 @@ onMounted(async () => {
                   :btn-mobile-font-size="11"
                   @update:value="updateCaloriesUnit"
                 />
-                <Input class="unit-multiplier-input" v-model="recordModal.caloriesMultiplier" type="number" min="1" step="1" :placeholder="recordModal.multiplierPlaceholder || '100'" />
+                <Input class="unit-multiplier-input" v-model="recordModal.caloriesMultiplier" type="number" min="1" step="1" :allow-clear="false" :placeholder="recordModal.multiplierPlaceholder || '100'" />
                 <span class="unit-text">u</span>
               </div>
             </div>
@@ -1138,7 +1140,6 @@ onMounted(async () => {
               <div class="field-row">
                 <div class="search-input-wrap">
                   <Input class="value-input" v-model="recordModal.amountValue" type="number" min="1" step="1" :placeholder="recordModal.amountPlaceholder || '100'" />
-                  <CircleBtn v-if="recordModal.amountValue" class="search-clear-btn" icon="close" :size="18" :font-size="11" aria-label="清除" @click="recordModal.amountValue = ''" />
                 </div>
                 <span class="unit-text">u</span>
               </div>
@@ -1157,7 +1158,7 @@ onMounted(async () => {
         </Card>
       </div>
 
-      <div v-if="settingsModal.show" class="modal-mask" @click.self="settingsModal.show = false">
+      <div v-if="settingsModal.show" class="modal-mask" :style="viewportMaskStyle" @click.self="settingsModal.show = false">
         <Card class="modal settings-modal">
           <div class="modal-title">设置</div>
           <div class="field-group">

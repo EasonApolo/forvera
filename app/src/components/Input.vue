@@ -28,7 +28,7 @@ const props = withDefaults(
 onMounted(() => {
   if (props.autofocus) {
     nextTick(() => {
-      inputRef.value?.focus({ preventScroll: true })
+      inputRef.value?.focus()
     })
   }
 })

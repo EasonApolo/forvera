@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import Btn from './Btn.vue'
+import { useVisualViewport } from '../utils/useVisualViewport'
+
+const { maskStyle: viewportMaskStyle, keyboardOpen } = useVisualViewport()
 
 const props = withDefaults(
   defineProps<{
@@ -39,7 +42,7 @@ const emit = defineEmits<{
 const maskClass = computed(() => ({
   'placement-bottom': props.placement === 'bottom',
   'placement-center': props.placement === 'center',
-  'padding-bottom': props.paddingBottom && props.placement === 'bottom',
+  'padding-bottom': props.paddingBottom && props.placement === 'bottom' && !keyboardOpen.value,
   'no-backdrop-blur': !props.blurBackdrop,
 }))
 
@@ -58,7 +61,7 @@ const handleConfirm = () => {
 
 <template>
   <Teleport to="body">
-    <div v-if="show" class="modal-mask" :class="maskClass" @click.self="closeOnMask && close()">
+    <div v-if="show" class="modal-mask" :class="maskClass" :style="viewportMaskStyle" @click.self="closeOnMask && close()">
       <div class="modal-panel" :style="maxWidth ? { maxWidth: `${maxWidth}px` } : undefined">
         <div v-if="title" class="modal-title">{{ title }}</div>
         <div class="modal-content">
@@ -106,7 +109,7 @@ const handleConfirm = () => {
 
 .modal-panel {
   width: min(calc(100% - 16px), 725px);
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 16px);
   overflow: auto;
   border-radius: 0.5rem;
   background: var(--card-bg);
