@@ -125,6 +125,9 @@ const navItems = computed(() => {
   if (isAdmin.value) {
     items.push({ key: 'action', label: '查询', active: currentTab.value === 'action' })
   }
+  if (pageMode.value === 'word' && !loading.value && !analysisError.value && result.value) {
+    items.push({ key: 'remember', label: '记住' })
+  }
   return items
 })
 
@@ -420,7 +423,6 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     streamText.value = ''
     streamModelId.value = ''
     if (!isRegenerate) {
-      revealed.value = false
       forgetCount.value = 0
     }
   }
@@ -556,7 +558,6 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
   }
 }
 
-const revealed = ref(false)
 const forgetCount = ref(0)
 const forgetting = ref(false)
 
@@ -581,10 +582,6 @@ const loadWordStats = async (targetWord: string) => {
   }
 }
 
-const revealWord = () => {
-  revealed.value = true
-}
-
 const handleForgot = async () => {
   const target = (result.value?.word || word.value || '').trim()
   if (!target || forgetting.value) return
@@ -592,12 +589,12 @@ const handleForgot = async () => {
   try {
     const res = await request('dictionary/forget', 'post', { word: target }, { withCredentials: false })
     forgetCount.value = Number(res?.forgetCount) || forgetCount.value + 1
+    toastStore.showToast({ content: `已记录（${forgetCount.value} 次）`, type: 'OK' })
     void loadCategoryGroups()
   } catch {
-    forgetCount.value += 1
+    toastStore.showToast({ content: '记录失败', type: 'ERR' })
   } finally {
     forgetting.value = false
-    revealed.value = true
   }
 }
 
@@ -666,6 +663,10 @@ const handleSelectNav = (key: string) => {
     currentTab.value = 'list'
     showSearchPanel.value = false
     void router.push({ name: 'dictionary' })
+    return
+  }
+  if (key === 'remember') {
+    void handleForgot()
   }
 }
 
@@ -941,15 +942,7 @@ onUnmounted(() => {
         <div class="error-title">查询失败</div>
         <div class="error-message">{{ analysisError }}</div>
       </div>
-      <div
-        v-if="pageMode === 'word' && !loading && !analysisError && result && !revealed"
-        class="reveal-gate"
-        @click="revealWord"
-      >
-        <div class="reveal-hint">已记住，查看</div>
-        <Btn type="primary" :loading="forgetting" @click.stop="handleForgot">又忘了！</Btn>
-      </div>
-      <div class="display" v-if="pageMode === 'word' && result && revealed">
+      <div class="display" v-if="pageMode === 'word' && result">
         <div class="word">{{ result.word }}</div>
         <div v-if="pronunciationLine" class="word-phonetic">{{ pronunciationLine }}</div>
         <div v-if="result.briefMeanings" class="word-brief">{{ result.briefMeanings }}</div>
@@ -1033,7 +1026,14 @@ onUnmounted(() => {
   >
     是否查询「{{ pendingQueryWord }}」？
   </Modal>
-  <BottomNavBar :items="navItems" @select="handleSelectNav" />
+  <BottomNavBar :items="navItems" @select="handleSelectNav">
+    <template #item-remember>
+      <span class="nav-remember">
+        <span class="nav-remember-main">记住</span>
+        <span class="nav-remember-sub">(这次一定)</span>
+      </span>
+    </template>
+  </BottomNavBar>
 </template>
 
 <style lang="less" scoped>
@@ -1245,19 +1245,22 @@ onUnmounted(() => {
   }
 }
 
-.reveal-gate {
-  min-height: 55vh;
-  display: flex;
+.nav-remember {
+  display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 1rem;
-  cursor: pointer;
-  user-select: none;
+  line-height: 1.05;
 
-  .reveal-hint {
+  .nav-remember-main {
     font-size: 13px;
-    color: var(--text-secondary);
+  }
+
+  .nav-remember-sub {
+    font-size: 9px;
+    opacity: 0.78;
+    transform: scale(0.92);
+    transform-origin: center top;
   }
 }
 
