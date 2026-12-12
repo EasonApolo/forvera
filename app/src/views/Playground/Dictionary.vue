@@ -805,7 +805,7 @@ onUnmounted(() => {
             v-if="pageMode === 'word' && word && !loading && !analysisError && result"
             class="forget-stats"
           >
-            忘记次数：<span class="forget-count-num" :style="forgetCountStyle">{{ forgetCount }}</span>
+            已记住：<span class="forget-count-num" :style="forgetCountStyle">{{ forgetCount }}</span>次
           </span>
           <Btn v-if="pageMode === 'word' && word && !loading && isAdmin" small @click="requery"
             >重新查询</Btn
