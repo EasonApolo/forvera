@@ -27,7 +27,7 @@ const props = withDefaults(
     closeOnMask: true,
     blurBackdrop: true,
     placement: 'center',
-    maxWidth: 375,
+    maxWidth: 734,
     paddingBottom: true,
     hideFooter: false,
   }
@@ -110,7 +110,8 @@ const handleConfirm = () => {
 }
 
 .modal-panel {
-  width: min(calc(100% - 16px), 725px);
+  width: min(calc(100% - 16px), 734px);
+  box-sizing: border-box;
   max-height: calc(100% - 16px);
   overflow: auto;
   border-radius: 0.5rem;

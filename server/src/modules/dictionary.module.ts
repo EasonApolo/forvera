@@ -190,11 +190,16 @@ const WordAnalysisSchema: GenAISchema = {
                 },
                 synonymsAnalysis: {
                   type: Type.ARRAY,
-                  description: '当前词义下的同义词与短语辨析',
+                  description:
+                    '当前词义下的同义词与短语辨析（term 必须严格去重，不得重复；尽量全面覆盖该词义下的常见同义词与短语，通常 4~8 项）',
                   items: {
                     type: Type.OBJECT,
                     properties: {
-                      term: { type: Type.STRING, description: '词或短语' },
+                      term: {
+                        type: Type.STRING,
+                        description:
+                          '不重复的英文词或短语（同一词义的 synonymsAnalysis 中严禁出现相同 term）',
+                      },
                       isOriginalWord: {
                         type: Type.BOOLEAN,
                         description: '是否原词',
@@ -374,7 +379,12 @@ class DictionaryService {
   5. 同义词层级：
   - 先按词性分类，再按词义分类。
   - 同义词辨析必须绑定在每个词义 definitions 的 synonymsAnalysis 中。
-  - 每个词义下必须包含原词本身、同义词和同义短语，usageShare 加和必须为 100。
+  - 严格去重：同一个 synonymsAnalysis 数组中每个条目的 term 必须唯一（忽略大小写），严禁出现重复的词或短语！尤其不能把原词输出两次，也不能把同一个词拆成两条不同语境的条目；原词本身只能出现 1 次（isOriginalWord 为 true），其余条目必须是与之不同的同义词或同义短语。
+  - 数量与覆盖度：只要该词义存在多个常见表达，不要只列 1~2 个词就结束，应充分发散并筛选出 4~8 个最具代表性的不重复词与短语（若该概念在英语中确实极冷门、只有少数几个对应词则按实际给出），尽量同时覆盖：
+    1) 日常高频词与通用表达；
+    2) 书面、正式或专业语境用词；
+    3) 常见的同义短语或动词搭配（例如“反驳”这一词义下，除了 refute、rebut，还应考虑 disprove、counter、contradict、dispute、debunk、argue against 等）。
+  - 每个词义下必须包含原词本身、同义词和同义短语，usageShare 加和必须为 100；usageContext 需清晰区分各自在语域、语气或侧重点上的差异。
   - 如果 "${word}" 在它的某个词义下是小众词汇，则usageShare要以通用词汇为整体，例如chopper指一种特殊的摩托车，它的usageShare以所有摩托车作为整体，chopper仅占少数，motorcycle占大多数，而不是仅考虑chopper这一小类摩托车，被查询词在usageShare中不是最多的是合理的。
 
   6. 词义通用分类：

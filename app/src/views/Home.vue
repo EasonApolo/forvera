@@ -97,7 +97,6 @@ const closeReplyPanel = () => {
     :blur-backdrop="false"
     :hide-footer="true"
     :close-on-mask="false"
-    :max-width="560"
   >
     <AddMessage :floating="true" @close="closeReplyPanel" />
   </Modal>
