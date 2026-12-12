@@ -164,16 +164,16 @@ class GeminiProvider {
     if (userId && isValidObjectId(userId)) {
       const user = await this.userModel
         .findById(userId)
-        .select('settings.ai.geminiKey')
+        .select('settings.aiSetting.geminiKey')
         .lean();
-      const key = `${(user as any)?.settings?.ai?.geminiKey || ''}`.trim();
+      const key = `${(user as any)?.settings?.aiSetting?.geminiKey || ''}`.trim();
       if (key) return key;
     }
     const fallbackUser = await this.userModel
-      .findOne({ 'settings.ai.geminiKey': { $exists: true, $ne: '' } })
-      .select('settings.ai.geminiKey')
+      .findOne({ 'settings.aiSetting.geminiKey': { $exists: true, $ne: '' } })
+      .select('settings.aiSetting.geminiKey')
       .lean();
-    return `${(fallbackUser as any)?.settings?.ai?.geminiKey || ''}`.trim();
+    return `${(fallbackUser as any)?.settings?.aiSetting?.geminiKey || ''}`.trim();
   }
 
   async *generateStream(
