@@ -16,6 +16,7 @@ import { Document, Model, Schema, isValidObjectId } from 'mongoose';
 import { InjectModel, MongooseModule } from '@nestjs/mongoose';
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
+import { UserSchema } from './user.module';
 
 // ===================== 类型 =====================
 export type AiProviderType = 'gemini' | 'deepseek';
@@ -69,6 +70,7 @@ interface AiProviderOptions {
   temperature?: number;
   schema?: object;
   systemInstruction?: string;
+  userId?: string;
 }
 
 export interface AiRecordDocument extends Document {
@@ -153,12 +155,37 @@ const AiRecordSchema = new Schema<AiRecordDocument>(
 // ===================== Providers =====================
 @Injectable()
 class GeminiProvider {
+  constructor(
+    @InjectModel('User')
+    private readonly userModel: Model<any>,
+  ) {}
+
+  private async resolveApiKey(userId?: string): Promise<string> {
+    if (userId && isValidObjectId(userId)) {
+      const user = await this.userModel
+        .findById(userId)
+        .select('settings.ai.geminiKey')
+        .lean();
+      const key = `${(user as any)?.settings?.ai?.geminiKey || ''}`.trim();
+      if (key) return key;
+    }
+    const fallbackUser = await this.userModel
+      .findOne({ 'settings.ai.geminiKey': { $exists: true, $ne: '' } })
+      .select('settings.ai.geminiKey')
+      .lean();
+    return `${(fallbackUser as any)?.settings?.ai?.geminiKey || ''}`.trim();
+  }
+
   async *generateStream(
     options: AiProviderOptions,
   ): AsyncGenerator<LlmStreamChunk> {
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-    });
+    const apiKey = await this.resolveApiKey(options.userId);
+    if (!apiKey) {
+      yield { error: '请先在个人配置中设置 Gemini API Key', errorType: 'api' };
+      return;
+    }
+
+    const ai = new GoogleGenAI({ apiKey });
 
     const stream = await ai.models.generateContentStream({
       model: options.model || MODEL_IDS.gemini,
@@ -321,6 +348,7 @@ export class AiService {
     provider: AiProviderType;
     modelId: AiRecordDocument['modelId'];
     prompt: string;
+    userId?: string;
     temperature?: number;
     schema?: object;
     onDone?: AiStreamHooks['onDone'];
@@ -558,6 +586,7 @@ export class AiService {
       provider,
       modelId: record.modelId,
       prompt,
+      userId: record.userId,
       temperature: params.temperature,
       schema: params.schema,
       onDone: params.onDone,
@@ -611,6 +640,7 @@ export class AiController {
   imports: [
     MongooseModule.forFeature([
       { name: AI_RECORD_MODEL_NAME, schema: AiRecordSchema },
+      { name: 'User', schema: UserSchema },
     ]),
   ],
   controllers: [AiController],
