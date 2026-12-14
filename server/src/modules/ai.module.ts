@@ -25,9 +25,12 @@ type AiStreamStatus = 'connecting' | 'pending' | 'streaming' | 'done' | 'error';
 export type AiErrorType = 'network' | 'api';
 const AI_RECORD_MODEL_NAME = 'AiRecord';
 
-/** 连接层错误特征：DNS/握手/超时/断开等 */
+/** 连接层错误特征：DNS/握手/超时/断开/流截断等 */
 const NETWORK_ERROR_PATTERN =
-  /(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|ETIMEOUT|ECONNRESET|EPIPE|EHOSTUNREACH|ENETUNREACH|EPROTO|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|fetch failed|socket hang up|network error)/i;
+  /(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|ETIMEOUT|ECONNRESET|EPIPE|EHOSTUNREACH|ENETUNREACH|EPROTO|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|fetch failed|socket hang up|network error|Incomplete JSON segment at the end|premature close|terminated)/i;
+
+const STREAM_TRUNCATED_PATTERN =
+  /(Incomplete JSON segment at the end|premature close|terminated)/i;
 
 export const classifyAiError = (err: any): AiErrorType => {
   const status = err?.status ?? err?.httpStatus;
@@ -354,103 +357,132 @@ export class AiService {
     onDone?: AiStreamHooks['onDone'];
   } & AiStreamModelParams) {
     const { recordId } = params;
-    let fullText = '';
-    let streamingStarted = false;
+    const maxAttempts = 3;
 
-    try {
-      // record 创建时即为 connecting；收到第一个 chunk 才代表连接已建立、开始生成
-      for await (const chunk of this.streamGenerate(params)) {
-        if (chunk.text) {
-          const isFirstChunk = !streamingStarted;
-          if (isFirstChunk) {
-            streamingStarted = true;
-            await this.aiRecordModel.updateOne(
-              { _id: recordId },
-              { $set: { status: 'streaming' } },
-            );
-          }
-          fullText += chunk.text;
-          await this.aiRecordModel.updateOne(
-            { _id: recordId },
-            { $set: { content: fullText, updatedAt: new Date() } },
-          );
-          this.emit(
-            recordId,
-            params.modelId,
-            isFirstChunk ? { status: 'streaming', text: chunk.text } : { text: chunk.text },
-          );
-        }
-        if (chunk.error) {
-          await this.aiRecordModel.updateOne(
-            { _id: recordId },
-            {
-              $set: {
-                status: 'error',
-                error: chunk.error,
-                errorType: chunk.errorType,
-                content: fullText,
-              },
-            },
-          );
-          this.emit(recordId, params.modelId, {
-            error: chunk.error,
-            errorType: chunk.errorType,
-            status: 'error',
-          });
-          this.releaseEmitter(recordId);
-          return;
-        }
-        if (chunk.done) {
-          const content = params.schema
-            ? JSON.stringify(JSON.parse(fullText), null, 2)
-            : fullText;
-          await this.aiRecordModel.updateOne(
-            { _id: recordId },
-            {
-              $set: {
-                status: 'done',
-                content,
-                updatedAt: new Date(),
-              },
-            },
-          );
-          await this.invokeOnDone(params.onDone, recordId, content);
-          this.emit(recordId, params.modelId, { status: 'done', content });
-          this.releaseEmitter(recordId);
-          return;
-        }
-      }
-
-      // 模型没抛 done 时兜底
-      const content = params.schema
-        ? JSON.stringify(JSON.parse(fullText), null, 2)
-        : fullText;
-      await this.aiRecordModel.updateOne(
-        { _id: recordId },
-        { $set: { status: 'done', content } },
-      );
-      await this.invokeOnDone(params.onDone, recordId, content);
-      this.emit(recordId, params.modelId, { status: 'done', content });
-      this.releaseEmitter(recordId);
-    } catch (err: any) {
-      this.logger.error(err);
-      const errorType = classifyAiError(err);
+    const finishSuccess = async (content: string) => {
       await this.aiRecordModel.updateOne(
         { _id: recordId },
         {
           $set: {
-            status: 'error',
-            error: err.message || 'AI failed',
-            errorType,
+            status: 'done',
+            content,
+            updatedAt: new Date(),
           },
         },
       );
-      this.emit(recordId, params.modelId, {
-        error: err.message || 'AI failed',
-        errorType,
-        status: 'error',
-      });
+      await this.invokeOnDone(params.onDone, recordId, content);
+      this.emit(recordId, params.modelId, { status: 'done', content });
       this.releaseEmitter(recordId);
+    };
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let fullText = '';
+      let streamingStarted = false;
+
+      try {
+        // record 创建时即为 connecting；收到第一个 chunk 才代表连接已建立、开始生成
+        for await (const chunk of this.streamGenerate(params)) {
+          if (chunk.text) {
+            const isFirstChunk = !streamingStarted;
+            if (isFirstChunk) {
+              streamingStarted = true;
+              await this.aiRecordModel.updateOne(
+                { _id: recordId },
+                { $set: { status: 'streaming' } },
+              );
+            }
+            fullText += chunk.text;
+            await this.aiRecordModel.updateOne(
+              { _id: recordId },
+              { $set: { content: fullText, updatedAt: new Date() } },
+            );
+            this.emit(
+              recordId,
+              params.modelId,
+              isFirstChunk ? { status: 'streaming', text: chunk.text } : { text: chunk.text },
+            );
+          }
+          if (chunk.error) {
+            await this.aiRecordModel.updateOne(
+              { _id: recordId },
+              {
+                $set: {
+                  status: 'error',
+                  error: chunk.error,
+                  errorType: chunk.errorType,
+                  content: fullText,
+                },
+              },
+            );
+            this.emit(recordId, params.modelId, {
+              error: chunk.error,
+              errorType: chunk.errorType,
+              status: 'error',
+            });
+            this.releaseEmitter(recordId);
+            return;
+          }
+          if (chunk.done) {
+            const content = params.schema
+              ? JSON.stringify(JSON.parse(fullText), null, 2)
+              : fullText;
+            await finishSuccess(content);
+            return;
+          }
+        }
+
+        // 模型没抛 done 时兜底
+        const content = params.schema
+          ? JSON.stringify(JSON.parse(fullText), null, 2)
+          : fullText;
+        await finishSuccess(content);
+        return;
+      } catch (err: any) {
+        const message = `${err?.message || err || ''}`;
+        if (STREAM_TRUNCATED_PATTERN.test(message)) {
+          // 若主干 JSON 已经完整接收、仅末尾 SSE 元数据被截断，直接按成功落库
+          if (params.schema && fullText.trim()) {
+            try {
+              const content = JSON.stringify(JSON.parse(fullText), null, 2);
+              await finishSuccess(content);
+              return;
+            } catch {
+              // JSON 确实未传完，走重试
+            }
+          }
+          if (attempt < maxAttempts) {
+            this.logger.warn(
+              `Stream truncated on attempt ${attempt}/${maxAttempts} for ${recordId}: ${message}, retrying...`,
+            );
+            await this.aiRecordModel.updateOne(
+              { _id: recordId },
+              { $set: { content: '', updatedAt: new Date() } },
+            );
+            this.emit(recordId, params.modelId, { content: '' });
+            continue;
+          }
+        }
+
+        this.logger.error(err);
+        const errorType = classifyAiError(err);
+        await this.aiRecordModel.updateOne(
+          { _id: recordId },
+          {
+            $set: {
+              status: 'error',
+              error: err.message || 'AI failed',
+              errorType,
+            },
+          },
+        );
+        this.emit(recordId, params.modelId, {
+          error: err.message || 'AI failed',
+          errorType,
+          status: 'error',
+        });
+        this.releaseEmitter(recordId);
+        return;
+      }
     }
   }
 

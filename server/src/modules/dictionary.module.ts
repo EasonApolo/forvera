@@ -15,6 +15,7 @@ import { Type, type Schema as GenAISchema } from '@google/genai';
 import { Public } from '../guards/jwt-auth.guard';
 import { OptionalParseIntPipe } from '../shared/parse-int.pipe';
 import {
+  calculateWordProficiency,
   DictionaryDTO,
   DictionaryRecord,
   DictionaryWordAnalysis,
@@ -29,7 +30,12 @@ const DICTIONARY_BIZ_ID = 'dictionary_look_up_word';
 interface DictionaryDocument extends Document {
   word: string;
   aiRecordId: string;
+  rememberCount?: number;
   forgetCount?: number;
+  lastAction?: 'remember' | 'forget';
+  lastReviewedAt?: Date;
+  firstCompletedAt?: Date;
+  classificationPaths?: string[][];
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -38,7 +44,12 @@ const DictionarySchema = new Schema<DictionaryDocument>(
   {
     word: { type: String, required: true, unique: true },
     aiRecordId: { type: String, required: true, default: '' },
+    rememberCount: { type: Number, default: 0 },
     forgetCount: { type: Number, default: 0 },
+    lastAction: { type: String, enum: ['remember', 'forget'] },
+    lastReviewedAt: { type: Date },
+    firstCompletedAt: { type: Date },
+    classificationPaths: { type: [[String]], default: undefined },
   },
   {
     collection: 'dictionary',
@@ -404,40 +415,145 @@ class DictionaryService {
     return this.dictionaryModel.findOne({ word });
   }
 
-  async getWordStats(word: string) {
-    const normalized = this.normalizeWord(word);
-    if (!normalized) return { word: '', forgetCount: 0 };
-    const doc = await this.dictionaryModel
-      .findOne({ word: normalized }, { word: 1, forgetCount: 1 })
-      .lean();
+  private formatWordStats(
+    normalized: string,
+    doc?: Pick<
+      DictionaryDocument,
+      'rememberCount' | 'forgetCount' | 'lastAction' | 'lastReviewedAt' | 'firstCompletedAt' | 'createdAt'
+    > | null,
+  ) {
+    const rememberCount = Math.max(0, Number(doc?.rememberCount) || 0);
+    const forgetCount = Math.max(0, Number(doc?.forgetCount) || 0);
+    const lastAction =
+      doc?.lastAction === 'remember' || doc?.lastAction === 'forget'
+        ? doc.lastAction
+        : null;
+    const lastReviewedAt = doc?.lastReviewedAt
+      ? new Date(doc.lastReviewedAt).toISOString()
+      : null;
+    const createdAt = doc?.firstCompletedAt
+      ? new Date(doc.firstCompletedAt).toISOString()
+      : doc?.createdAt
+        ? new Date(doc.createdAt).toISOString()
+        : null;
     return {
       word: normalized,
-      forgetCount: Number(doc?.forgetCount) || 0,
+      rememberCount,
+      forgetCount,
+      lastAction,
+      lastReviewedAt,
+      createdAt,
+      proficiency: calculateWordProficiency({
+        rememberCount,
+        forgetCount,
+        lastAction,
+        lastReviewedAt,
+        createdAt,
+      }),
     };
   }
 
-  async incrementForgetCount(word: string) {
+  async getWordStats(word: string) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized) return this.formatWordStats('');
+    const doc = await this.dictionaryModel
+      .findOne(
+        { word: normalized },
+        { word: 1, rememberCount: 1, forgetCount: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
+      )
+      .lean();
+    return this.formatWordStats(normalized, doc);
+  }
+
+  async reviewWord(
+    word: string,
+    options: {
+      rememberDelta?: number;
+      forgetDelta?: number;
+      restoreLastReviewedAt?: string | null;
+      restoreLastAction?: 'remember' | 'forget' | null;
+    },
+  ) {
     const normalized = this.normalizeWord(word);
     if (!normalized) {
       throw new BadRequestException('word is required');
     }
-    const doc = await this.dictionaryModel
-      .findOneAndUpdate(
+    const existing = await this.dictionaryModel
+      .findOne(
         { word: normalized },
-        { $inc: { forgetCount: 1 } },
-        { new: true },
+        { word: 1, rememberCount: 1, forgetCount: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
       )
       .lean();
-    return {
-      word: normalized,
-      forgetCount: Number(doc?.forgetCount) || 0,
+    if (!existing) {
+      throw new BadRequestException('word not found');
+    }
+
+    const rememberDelta = Number(options.rememberDelta) || 0;
+    const forgetDelta = Number(options.forgetDelta) || 0;
+    const nextRemember = Math.max(0, (Number(existing.rememberCount) || 0) + rememberDelta);
+    const nextForget = Math.max(0, (Number(existing.forgetCount) || 0) + forgetDelta);
+
+    const setPayload: Record<string, any> = {
+      rememberCount: nextRemember,
+      forgetCount: nextForget,
     };
+    const unsetPayload: Record<string, any> = {};
+
+    if (options.restoreLastReviewedAt !== undefined) {
+      if (options.restoreLastReviewedAt === null || options.restoreLastReviewedAt === '') {
+        unsetPayload.lastReviewedAt = '';
+      } else {
+        const restored = new Date(options.restoreLastReviewedAt);
+        if (Number.isFinite(restored.getTime())) {
+          setPayload.lastReviewedAt = restored;
+        }
+      }
+    } else if (rememberDelta > 0 || forgetDelta > 0) {
+      setPayload.lastReviewedAt = new Date();
+    }
+
+    if (options.restoreLastAction !== undefined) {
+      if (options.restoreLastAction === 'remember' || options.restoreLastAction === 'forget') {
+        setPayload.lastAction = options.restoreLastAction;
+      } else {
+        unsetPayload.lastAction = '';
+      }
+    } else if (forgetDelta > 0) {
+      setPayload.lastAction = 'forget';
+    } else if (rememberDelta > 0) {
+      setPayload.lastAction = 'remember';
+    }
+
+    const update: Record<string, any> = { $set: setPayload };
+    if (Object.keys(unsetPayload).length) {
+      update.$unset = unsetPayload;
+    }
+
+    const doc = await this.dictionaryModel
+      .findOneAndUpdate({ word: normalized }, update, { new: true })
+      .lean();
+    return this.formatWordStats(normalized, doc);
   }
 
-  async upsertAiLink(word: string, aiRecordId: string) {
+  async incrementForgetCount(word: string) {
+    return this.reviewWord(word, { forgetDelta: 1 });
+  }
+
+  async upsertAiLink(
+    word: string,
+    aiRecordId: string,
+    classificationPaths?: string[][],
+  ) {
+    const setPayload: Record<string, any> = { aiRecordId };
+    const unsetPayload: Record<string, any> = { analysis: '', root: '' };
+    if (classificationPaths !== undefined) {
+      setPayload.classificationPaths = classificationPaths;
+    } else {
+      unsetPayload.classificationPaths = '';
+    }
     return this.dictionaryModel.findOneAndUpdate(
       { word },
-      { $set: { aiRecordId }, $unset: { analysis: '', root: '' } },
+      { $set: setPayload, $unset: unsetPayload },
       { upsert: true, new: true },
     );
   }
@@ -465,12 +581,35 @@ class DictionaryService {
     } catch {
       analysis = null;
     }
+    const paths = this.getClassificationPaths(content);
     const target = this.resolveStoredWord(analysis);
+    const ensureFirstCompletedAt = async (wordToMark: string) => {
+      if (typeof this.dictionaryModel.updateOne !== 'function') return;
+      await this.dictionaryModel.updateOne(
+        {
+          word: wordToMark,
+          $or: [
+            { firstCompletedAt: { $exists: false } },
+            { firstCompletedAt: null },
+          ],
+        },
+        { $set: { firstCompletedAt: new Date() } },
+      );
+    };
+
     if (!target || target === source) {
+      if (typeof this.dictionaryModel.updateOne === 'function') {
+        await this.dictionaryModel.updateOne(
+          { word: source },
+          { $set: { classificationPaths: paths } },
+        );
+      }
+      await ensureFirstCompletedAt(source);
       return { relinked: false, target: source };
     }
 
-    await this.upsertAiLink(target, aiRecordId);
+    await this.upsertAiLink(target, aiRecordId, paths);
+    await ensureFirstCompletedAt(target);
     await this.dictionaryModel.deleteMany({ word: source });
     try {
       await this.deleteLearningWord(target);
@@ -632,11 +771,24 @@ class DictionaryService {
    */
   async getCategoryGroups(excludeWord?: string) {
     const rows = await this.dictionaryModel
-      .find({}, { word: 1, aiRecordId: 1, updatedAt: 1, createdAt: 1, forgetCount: 1 })
-      .sort({ updatedAt: -1, createdAt: -1 })
+      .find(
+        {},
+        {
+          word: 1,
+          aiRecordId: 1,
+          updatedAt: 1,
+          createdAt: 1,
+          rememberCount: 1,
+          forgetCount: 1,
+          lastAction: 1,
+          lastReviewedAt: 1,
+          firstCompletedAt: 1,
+          classificationPaths: 1,
+        },
+      )
+      .sort({ createdAt: -1 })
       .lean();
 
-    const records = await this.getAiRecords(rows.map((row) => row.aiRecordId));
     const latestByWord = new Map<string, (typeof rows)[number]>();
     for (const row of rows) {
       const wordLower = row.word.toLowerCase();
@@ -645,21 +797,60 @@ class DictionaryService {
       latestByWord.set(wordLower, row);
     }
 
+    const uncachedRows = Array.from(latestByWord.values()).filter(
+      (row) => !Array.isArray(row.classificationPaths),
+    );
+    const records = uncachedRows.length
+      ? await this.getAiRecords(uncachedRows.map((row) => row.aiRecordId))
+      : new Map();
+    const backfillOps: Array<{
+      updateOne: { filter: { _id: any }; update: { $set: { classificationPaths: string[][] } } };
+    }> = [];
+
     interface WordEntry {
       word: string;
+      createdAt?: string;
       updatedAt?: string;
+      lastAction?: 'remember' | 'forget';
+      lastReviewedAt?: string;
+      rememberCount: number;
       forgetCount: number;
+      proficiency: number;
     }
     const toIso = (value?: Date) => {
       if (!value) return undefined;
       const time = new Date(value).getTime();
       return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
     };
-    const entryFor = (row: (typeof rows)[number]): WordEntry => ({
-      word: row.word,
-      updatedAt: toIso(row.updatedAt || row.createdAt),
-      forgetCount: Number(row.forgetCount) || 0,
-    });
+    const now = Date.now();
+    const entryFor = (row: (typeof rows)[number]): WordEntry => {
+      const rememberCount = Math.max(0, Number(row.rememberCount) || 0);
+      const forgetCount = Math.max(0, Number(row.forgetCount) || 0);
+      const lastAction =
+        row.lastAction === 'remember' || row.lastAction === 'forget'
+          ? row.lastAction
+          : undefined;
+      const createdAt = toIso(row.createdAt || row.updatedAt);
+      const firstCompletedAt = toIso(row.firstCompletedAt) || createdAt;
+      const lastReviewedAt = toIso(row.lastReviewedAt);
+      return {
+        word: row.word,
+        createdAt,
+        updatedAt: toIso(row.updatedAt || row.createdAt),
+        lastAction,
+        lastReviewedAt,
+        rememberCount,
+        forgetCount,
+        proficiency: calculateWordProficiency({
+          rememberCount,
+          forgetCount,
+          lastAction,
+          lastReviewedAt,
+          createdAt: firstCompletedAt,
+          now,
+        }),
+      };
+    };
 
     interface CategoryNode {
       label: string;
@@ -675,9 +866,20 @@ class DictionaryService {
     const unclassified = new Map<string, WordEntry>();
 
     for (const row of latestByWord.values()) {
-      const paths = this.getClassificationPaths(
-        records.get(row.aiRecordId)?.content,
-      );
+      let paths: string[][];
+      if (Array.isArray(row.classificationPaths)) {
+        paths = row.classificationPaths;
+      } else {
+        paths = this.getClassificationPaths(records.get(row.aiRecordId)?.content);
+        if (row._id && records.has(row.aiRecordId)) {
+          backfillOps.push({
+            updateOne: {
+              filter: { _id: row._id },
+              update: { $set: { classificationPaths: paths } },
+            },
+          });
+        }
+      }
       const entry = entryFor(row);
       if (!paths.length) {
         unclassified.set(row.word.toLowerCase(), entry);
@@ -712,8 +914,12 @@ class DictionaryService {
           .map(([wordLower, entry]) => ({
             word: entry.word,
             wordLower,
+            createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
+            lastReviewedAt: entry.lastReviewedAt,
+            rememberCount: entry.rememberCount,
             forgetCount: entry.forgetCount,
+            proficiency: entry.proficiency,
           })),
         children,
       };
@@ -734,11 +940,21 @@ class DictionaryService {
           .map(([wordLower, entry]) => ({
             word: entry.word,
             wordLower,
+            createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
+            lastReviewedAt: entry.lastReviewedAt,
+            rememberCount: entry.rememberCount,
             forgetCount: entry.forgetCount,
+            proficiency: entry.proficiency,
           }))
           .sort((a, b) => a.word.localeCompare(b.word, 'en')),
         children: [],
+      });
+    }
+
+    if (backfillOps.length && typeof this.dictionaryModel.bulkWrite === 'function') {
+      void this.dictionaryModel.bulkWrite(backfillOps).catch((err) => {
+        console.error('backfill classificationPaths failed', err);
       });
     }
 
@@ -847,6 +1063,26 @@ class DictionaryController {
   @Post('forget')
   async forget(@Body() dto: { word?: string }) {
     return this.dictionaryService.incrementForgetCount(dto?.word || '');
+  }
+
+  @Public()
+  @Post('review')
+  async review(
+    @Body()
+    dto: {
+      word?: string;
+      rememberDelta?: number;
+      forgetDelta?: number;
+      restoreLastReviewedAt?: string | null;
+      restoreLastAction?: 'remember' | 'forget' | null;
+    },
+  ) {
+    return this.dictionaryService.reviewWord(dto?.word || '', {
+      rememberDelta: dto?.rememberDelta,
+      forgetDelta: dto?.forgetDelta,
+      restoreLastReviewedAt: dto?.restoreLastReviewedAt,
+      restoreLastAction: dto?.restoreLastAction,
+    });
   }
 
   @Public()

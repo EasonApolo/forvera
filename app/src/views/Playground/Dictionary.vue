@@ -12,7 +12,7 @@ import Text from '@/components/Text.vue'
 import { request } from '@/utils/request'
 import { fixMojibake } from '@/utils/common'
 import { ip } from '@/config'
-import type { DictionaryDefinition, DictionaryRecord, DictionaryWordAnalysis } from 'shared/types/dictionary'
+import { calculateWordProficiency, type DictionaryDefinition, type DictionaryRecord, type DictionaryWordAnalysis } from 'shared/types/dictionary'
 import BottomNavBar from '@/components/layout/BottomNavBar.vue'
 import Modal from '@/components/Modal.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
@@ -59,7 +59,17 @@ const streamStatus = ref<'connecting' | 'streaming'>('connecting')
 const analysisError = ref('')
 const searchResults = ref<Partial<DictionaryRecord>[]>([])
 
-type CategoryWord = { word: string; wordLower: string; updatedAt?: string; forgetCount?: number }
+type CategoryWord = {
+  word: string
+  wordLower: string
+  createdAt?: string
+  updatedAt?: string
+  lastAction?: 'remember' | 'forget' | null
+  lastReviewedAt?: string
+  rememberCount?: number
+  forgetCount?: number
+  proficiency?: number
+}
 type CategoryNode = {
   label: string
   count: number
@@ -126,7 +136,8 @@ const navItems = computed(() => {
     items.push({ key: 'action', label: '查询', active: currentTab.value === 'action' })
   }
   if (pageMode.value === 'word' && !loading.value && !analysisError.value && result.value) {
-    items.push({ key: 'remember', label: '记住' })
+    items.push({ key: 'remember', label: '记住', active: sessionAction.value === 'remember' })
+    items.push({ key: 'forgot', label: '又忘了😭', active: sessionAction.value === 'forget' })
   }
   return items
 })
@@ -168,28 +179,47 @@ const loadLearningWords = async () => {
   learningTotal.value = Number(res?.total) || 0
 }
 
-// ==================== 全部词汇（最近按查询时间，全部按字母分组） ====================
+// ==================== 全部词汇（最近按创建时间，记忆按熟练度，全部按字母分组） ====================
 
-type AllWord = { word: string; updatedAt: number; forgetCount: number }
+type AllWord = {
+  word: string
+  createdAt: number
+  updatedAt: number
+  rememberCount: number
+  forgetCount: number
+  proficiency: number
+}
 
-/** 分类树里包含所有已查过的词（含未分类组），摊平去重，保留最近一次查询时间 */
+/** 分类树里包含所有已查过的词（含未分类组），摊平去重 */
 const allWords = computed(() => {
   const unique = new Map<string, AllWord>()
   const stack = [...categoryTree.value]
   while (stack.length) {
     const node = stack.pop()!
     for (const item of node.words) {
+      const createdAt = item.createdAt ? Date.parse(item.createdAt) : (item.updatedAt ? Date.parse(item.updatedAt) : 0)
       const updatedAt = item.updatedAt ? Date.parse(item.updatedAt) : 0
+      const rememberCount = Number(item.rememberCount) || 0
       const forgetCount = Number(item.forgetCount) || 0
+      const proficiency = typeof item.proficiency === 'number'
+        ? item.proficiency
+        : calculateWordProficiency({
+            rememberCount,
+            forgetCount,
+            lastAction: item.lastAction,
+            lastReviewedAt: item.lastReviewedAt,
+            createdAt: item.createdAt || item.updatedAt,
+          })
       const prev = unique.get(item.wordLower)
-      if (!prev || updatedAt > prev.updatedAt) {
+      if (!prev || createdAt > prev.createdAt) {
         unique.set(item.wordLower, {
           word: item.word,
+          createdAt: Number.isFinite(createdAt) ? createdAt : 0,
           updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          rememberCount: Math.max(prev?.rememberCount || 0, rememberCount),
           forgetCount: Math.max(prev?.forgetCount || 0, forgetCount),
+          proficiency,
         })
-      } else if (forgetCount > prev.forgetCount) {
-        prev.forgetCount = forgetCount
       }
     }
     stack.push(...node.children)
@@ -197,26 +227,60 @@ const allWords = computed(() => {
   return Array.from(unique.values())
 })
 
-const allWordMode = ref<'recent' | 'forget' | 'all'>('recent')
+const allWordMode = ref<'recent' | 'memory' | 'all'>('recent')
+const displayLimit = ref(200)
+
+watch(allWordMode, () => {
+  displayLimit.value = 200
+  if (allWordsListRef.value) allWordsListRef.value.scrollTop = 0
+})
+
+const handleAllWordsScroll = (event: Event) => {
+  if (allWordMode.value === 'all') return
+  const el = event.target as HTMLElement | null
+  if (!el) return
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80 && displayLimit.value < allWords.value.length) {
+    displayLimit.value += 200
+  }
+}
 
 const recentWords = computed(() =>
-  [...allWords.value].sort((a, b) => b.updatedAt - a.updatedAt || a.word.localeCompare(b.word, 'en')),
+  [...allWords.value]
+    .sort((a, b) => b.createdAt - a.createdAt || a.word.localeCompare(b.word, 'en'))
+    .slice(0, displayLimit.value),
 )
 
-const forgetWordGroups = computed(() => {
-  const sorted = [...allWords.value].sort(
-    (a, b) => b.forgetCount - a.forgetCount || b.updatedAt - a.updatedAt || a.word.localeCompare(b.word, 'en'),
-  )
-  const groups: { count: number; words: AllWord[] }[] = []
-  for (const item of sorted) {
-    const last = groups[groups.length - 1]
-    if (last && last.count === item.forgetCount) {
-      last.words.push(item)
-    } else {
-      groups.push({ count: item.forgetCount, words: [item] })
-    }
+const memoryWords = computed(() =>
+  [...allWords.value]
+    .sort(
+      (a, b) =>
+        a.proficiency - b.proficiency ||
+        b.forgetCount - a.forgetCount ||
+        a.createdAt - b.createdAt ||
+        a.word.localeCompare(b.word, 'en'),
+    )
+    .slice(0, displayLimit.value),
+)
+
+const PROFICIENCY_BUCKETS = [
+  { label: '0% - 19% · 亟需复习', min: 0, max: 19 },
+  { label: '20% - 39% · 生疏初识', min: 20, max: 39 },
+  { label: '40% - 59% · 巩固记忆', min: 40, max: 59 },
+  { label: '60% - 79% · 较为熟练', min: 60, max: 79 },
+  { label: '80% - 100% · 牢固掌握', min: 80, max: 100 },
+]
+
+const memoryWordGroups = computed(() => {
+  const groups: Array<{ label: string; words: AllWord[] }> = PROFICIENCY_BUCKETS.map((b) => ({
+    label: b.label,
+    words: [],
+  }))
+  for (const item of memoryWords.value) {
+    const idx = PROFICIENCY_BUCKETS.findIndex((b) => item.proficiency >= b.min && item.proficiency <= b.max)
+    const target = groups[idx >= 0 ? idx : 0]
+    target.words.push(item)
   }
-  return groups
+  return groups.filter((g) => g.words.length > 0)
 })
 
 const allWordsListRef = ref<HTMLElement | null>(null)
@@ -423,7 +487,14 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     streamText.value = ''
     streamModelId.value = ''
     if (!isRegenerate) {
+      rememberCount.value = 0
       forgetCount.value = 0
+      lastAction.value = null
+      lastReviewedAt.value = null
+      wordCreatedAt.value = null
+      initialLastAction.value = null
+      initialLastReviewedAt.value = null
+      sessionAction.value = null
     }
   }
 
@@ -558,16 +629,25 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
   }
 }
 
+const rememberCount = ref(0)
 const forgetCount = ref(0)
-const forgetting = ref(false)
+const lastAction = ref<'remember' | 'forget' | null>(null)
+const lastReviewedAt = ref<string | null>(null)
+const wordCreatedAt = ref<string | null>(null)
+const initialLastAction = ref<'remember' | 'forget' | null>(null)
+const initialLastReviewedAt = ref<string | null>(null)
+const sessionAction = ref<'remember' | 'forget' | null>(null)
+const reviewing = ref(false)
 
-const forgetCountStyle = computed(() => {
-  const n = Math.max(0, forgetCount.value)
-  return {
-    fontSize: `${Math.min(22, 12 + n * 1.5)}px`,
-    fontWeight: Math.min(900, 400 + n * 100),
-  }
-})
+const currentProficiency = computed(() =>
+  calculateWordProficiency({
+    rememberCount: rememberCount.value,
+    forgetCount: forgetCount.value,
+    lastAction: lastAction.value,
+    lastReviewedAt: lastReviewedAt.value,
+    createdAt: wordCreatedAt.value,
+  }),
+)
 
 const loadWordStats = async (targetWord: string) => {
   const q = `${targetWord || ''}`.trim()
@@ -575,26 +655,74 @@ const loadWordStats = async (targetWord: string) => {
   try {
     const res = await request('dictionary/stats', 'get', { word: q }, { withCredentials: false })
     if (word.value.trim().toLowerCase() === q.toLowerCase() || result.value?.word?.toLowerCase() === q.toLowerCase()) {
+      rememberCount.value = Number(res?.rememberCount) || 0
       forgetCount.value = Number(res?.forgetCount) || 0
+      lastAction.value = res?.lastAction === 'remember' || res?.lastAction === 'forget' ? res.lastAction : null
+      lastReviewedAt.value = res?.lastReviewedAt || null
+      wordCreatedAt.value = res?.createdAt || null
+      if (sessionAction.value === null) {
+        initialLastAction.value = lastAction.value
+        initialLastReviewedAt.value = lastReviewedAt.value
+      }
     }
   } catch {
     // ignore stats fetch failure
   }
 }
 
-const handleForgot = async () => {
+const handleReviewAction = async (action: 'remember' | 'forget') => {
   const target = (result.value?.word || word.value || '').trim()
-  if (!target || forgetting.value) return
-  forgetting.value = true
+  if (!target || reviewing.value) return
+
+  const prevAction = sessionAction.value
+  let nextAction: 'remember' | 'forget' | null = action
+  let rememberDelta = 0
+  let forgetDelta = 0
+  let restoreLastReviewedAt: string | null | undefined
+  let restoreLastAction: 'remember' | 'forget' | null | undefined
+
+  if (prevAction === action) {
+    nextAction = null
+    if (action === 'remember') rememberDelta = -1
+    else forgetDelta = -1
+    restoreLastReviewedAt = initialLastReviewedAt.value
+    restoreLastAction = initialLastAction.value
+  } else {
+    if (prevAction === 'remember') rememberDelta -= 1
+    if (prevAction === 'forget') forgetDelta -= 1
+    if (action === 'remember') rememberDelta += 1
+    else forgetDelta += 1
+  }
+
+  reviewing.value = true
   try {
-    const res = await request('dictionary/forget', 'post', { word: target }, { withCredentials: false })
-    forgetCount.value = Number(res?.forgetCount) || forgetCount.value + 1
-    toastStore.showToast({ content: `已记录（${forgetCount.value} 次）`, type: 'OK' })
+    const payload: Record<string, any> = {
+      word: target,
+      rememberDelta,
+      forgetDelta,
+    }
+    if (restoreLastReviewedAt !== undefined) {
+      payload.restoreLastReviewedAt = restoreLastReviewedAt
+    }
+    if (restoreLastAction !== undefined) {
+      payload.restoreLastAction = restoreLastAction
+    }
+    const res = await request('dictionary/review', 'post', payload, { withCredentials: false })
+    rememberCount.value = Number(res?.rememberCount) || 0
+    forgetCount.value = Number(res?.forgetCount) || 0
+    lastAction.value = res?.lastAction === 'remember' || res?.lastAction === 'forget' ? res.lastAction : null
+    lastReviewedAt.value = res?.lastReviewedAt || null
+    wordCreatedAt.value = res?.createdAt || wordCreatedAt.value
+    sessionAction.value = nextAction
+    toastStore.showToast({
+      content: nextAction === null ? '已取消记录' : nextAction === 'remember' ? '已记录：记住' : '已记录：又忘了',
+      type: 'OK',
+    })
     void loadCategoryGroups()
   } catch {
     toastStore.showToast({ content: '记录失败', type: 'ERR' })
   } finally {
-    forgetting.value = false
+    reviewing.value = false
   }
 }
 
@@ -662,11 +790,16 @@ const handleSelectNav = (key: string) => {
   if (key === 'list') {
     currentTab.value = 'list'
     showSearchPanel.value = false
+    sessionAction.value = null
     void router.push({ name: 'dictionary' })
     return
   }
   if (key === 'remember') {
-    void handleForgot()
+    void handleReviewAction('remember')
+    return
+  }
+  if (key === 'forgot') {
+    void handleReviewAction('forget')
   }
 }
 
@@ -805,7 +938,8 @@ onUnmounted(() => {
             v-if="pageMode === 'word' && word && !loading && !analysisError && result"
             class="forget-stats"
           >
-            已记住：<span class="forget-count-num" :style="forgetCountStyle">{{ forgetCount }}</span>次
+            熟练度 <span class="forget-count-num">{{ currentProficiency }}%</span>
+            <span class="stats-detail">（记{{ rememberCount }} 忘{{ forgetCount }}）</span>
           </span>
           <Btn v-if="pageMode === 'word' && word && !loading && isAdmin" small @click="requery"
             >重新查询</Btn
@@ -861,24 +995,25 @@ onUnmounted(() => {
             <span>全部词汇<span class="learning-total">（{{ allWordCount }}）</span></span>
             <span class="all-words-mode">
               <Btn small :type="allWordMode === 'recent' ? 'primary' : undefined" @click="allWordMode = 'recent'">最近</Btn>
-              <Btn small :type="allWordMode === 'forget' ? 'primary' : undefined" @click="allWordMode = 'forget'">难记</Btn>
+              <Btn small :type="allWordMode === 'memory' ? 'primary' : undefined" @click="allWordMode = 'memory'">记忆</Btn>
               <Btn small :type="allWordMode === 'all' ? 'primary' : undefined" @click="allWordMode = 'all'">alphabet</Btn>
             </span>
           </div>
         </template>
         <div class="all-words-body" :class="{ 'with-index': allWordMode === 'all' && allWordCount }">
-          <div ref="allWordsListRef" class="all-words-list">
+          <div ref="allWordsListRef" class="all-words-list" @scroll="handleAllWordsScroll">
             <div v-if="!allWordCount" class="category-empty">no result</div>
             <template v-else-if="allWordMode === 'recent'">
               <div class="word-chip" v-for="item in recentWords" :key="item.word" @click="goWord(item.word)">
                 {{ item.word }}
               </div>
             </template>
-            <template v-else-if="allWordMode === 'forget'">
-              <template v-for="group in forgetWordGroups" :key="group.count">
-                <div class="letter-header">{{ group.count }} 次</div>
+            <template v-else-if="allWordMode === 'memory'">
+              <template v-for="group in memoryWordGroups" :key="group.label">
+                <div class="letter-header">{{ group.label }}（{{ group.words.length }}）</div>
                 <div class="word-chip" v-for="item in group.words" :key="item.word" @click="goWord(item.word)">
-                  {{ item.word }}
+                  <span>{{ item.word }}</span>
+                  <span class="chip-count">{{ item.proficiency }}%</span>
                 </div>
               </template>
             </template>
@@ -1032,6 +1167,9 @@ onUnmounted(() => {
         <span class="nav-remember-main">记住</span>
         <span class="nav-remember-sub">(这次一定)</span>
       </span>
+    </template>
+    <template #item-forgot>
+      <span class="nav-forgot">又忘了😭</span>
     </template>
   </BottomNavBar>
 </template>
@@ -1240,9 +1378,18 @@ onUnmounted(() => {
 
   .forget-count-num {
     color: var(--text);
+    font-weight: 600;
     margin-left: 1px;
-    transition: font-size 0.15s ease;
   }
+
+  .stats-detail {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+}
+
+.nav-forgot {
+  font-size: 13px;
 }
 
 .nav-remember {

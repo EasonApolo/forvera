@@ -43,7 +43,7 @@ describe('DictionaryController.analyze', () => {
     expect(aiService.stream.mock.calls[0][0]).not.toHaveProperty('sessionId');
     expect(dictionaryModel.findOneAndUpdate).toHaveBeenCalledWith(
       { word: 'cat' },
-      { $set: { aiRecordId: 'new-record' }, $unset: { analysis: '', root: '' } },
+      { $set: { aiRecordId: 'new-record' }, $unset: { analysis: '', root: '', classificationPaths: '' } },
       { upsert: true, new: true },
     );
   });
@@ -123,7 +123,7 @@ describe('DictionaryService adoptAnalysis', () => {
     expect(result).toMatchObject({ relinked: true, target: 'greatest' });
     expect(findOneAndUpdate).toHaveBeenCalledWith(
       { word: 'greatest' },
-      { $set: { aiRecordId: 'record-1' }, $unset: { analysis: '', root: '' } },
+      { $set: { aiRecordId: 'record-1', classificationPaths: [] }, $unset: { analysis: '', root: '' } },
       { upsert: true, new: true },
     );
     expect(deleteMany).toHaveBeenCalledWith({ word: 'gretest' });
@@ -149,7 +149,7 @@ describe('DictionaryService adoptAnalysis', () => {
     expect(result).toMatchObject({ relinked: true, target: 'add' });
     expect(findOneAndUpdate).toHaveBeenCalledWith(
       { word: 'add' },
-      { $set: { aiRecordId: 'record-new' }, $unset: { analysis: '', root: '' } },
+      { $set: { aiRecordId: 'record-new', classificationPaths: [] }, $unset: { analysis: '', root: '' } },
       { upsert: true, new: true },
     );
     expect(deleteMany).toHaveBeenCalledWith({ word: 'added' });
