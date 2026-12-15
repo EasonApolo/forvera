@@ -4,7 +4,10 @@ import {
   Controller,
   Get,
   Injectable,
+  Logger,
   Module,
+  OnModuleDestroy,
+  OnModuleInit,
   Post,
   Query,
   Res,
@@ -264,7 +267,12 @@ class DeleteWordDTO {
 }
 
 @Injectable()
-class DictionaryService {
+class DictionaryService implements OnModuleInit, OnModuleDestroy {
+  static readonly ERROR_RETRY_INTERVAL_MS = 60 * 60 * 1000;
+  private readonly logger = new Logger(DictionaryService.name);
+  private errorRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private isRetryingErrorWord = false;
+
   constructor(
     @InjectModel(DICTIONARY_MODEL_NAME)
     private readonly dictionaryModel: Model<DictionaryDocument>,
@@ -272,6 +280,113 @@ class DictionaryService {
     private readonly learningModel: Model<DictionaryLearningDocument>,
     private readonly aiService: AiService,
   ) {}
+
+  onModuleInit() {
+    void this.syncErrorRetryTimer().catch((err) => {
+      this.logger.error('syncErrorRetryTimer on init failed', err);
+    });
+  }
+
+  onModuleDestroy() {
+    this.clearErrorRetryTimer();
+  }
+
+  hasErrorRetryTimer() {
+    return this.errorRetryTimer !== null;
+  }
+
+  clearErrorRetryTimer() {
+    if (this.errorRetryTimer) {
+      clearTimeout(this.errorRetryTimer);
+      this.errorRetryTimer = null;
+    }
+  }
+
+  scheduleErrorRetryTimer(reset = false) {
+    if (this.errorRetryTimer) {
+      if (!reset) return;
+      clearTimeout(this.errorRetryTimer);
+      this.errorRetryTimer = null;
+    }
+    this.errorRetryTimer = setTimeout(() => {
+      this.errorRetryTimer = null;
+      void this.processOneErrorWord();
+    }, DictionaryService.ERROR_RETRY_INTERVAL_MS);
+    this.errorRetryTimer.unref?.();
+  }
+
+  resetErrorRetryTimerIfActive() {
+    if (this.errorRetryTimer) {
+      this.scheduleErrorRetryTimer(true);
+    }
+  }
+
+  async findEarliestErrorWord(): Promise<string | null> {
+    if (typeof this.dictionaryModel?.find !== 'function') return null;
+    const rows = await this.dictionaryModel
+      .find({}, { word: 1, aiRecordId: 1, createdAt: 1 })
+      .sort({ createdAt: 1 })
+      .lean();
+    if (!rows.length) return null;
+
+    const recordIds = rows.map((row) => row.aiRecordId).filter(Boolean);
+    if (!recordIds.length) return null;
+
+    const records =
+      typeof (this.aiService as any)?.getRecordStatuses === 'function'
+        ? await (this.aiService as any).getRecordStatuses(recordIds)
+        : (await this.aiService?.getRecords?.(recordIds)) || [];
+    const statusById = new Map<string, string>(
+      records.map((rec: any) => [String(rec._id), rec.status]),
+    );
+
+    const earliest = rows.find(
+      (row) => row.aiRecordId && statusById.get(String(row.aiRecordId)) === 'error',
+    );
+    return earliest?.word || null;
+  }
+
+  async syncErrorRetryTimer() {
+    const earliest = await this.findEarliestErrorWord();
+    if (earliest) {
+      this.scheduleErrorRetryTimer(false);
+    } else {
+      this.clearErrorRetryTimer();
+    }
+  }
+
+  async processOneErrorWord() {
+    if (this.isRetryingErrorWord) return;
+    this.isRetryingErrorWord = true;
+    try {
+      const targetWord = await this.findEarliestErrorWord();
+      if (!targetWord) {
+        this.clearErrorRetryTimer();
+        return;
+      }
+      this.logger.log(`Retrying earliest error dictionary word: ${targetWord}`);
+      const knownCategoryPaths = await this.getKnownCategoryPaths(30, targetWord);
+      await this.aiService.runHeadless({
+        bizId: DICTIONARY_BIZ_ID,
+        question: targetWord,
+        prompt: this.buildPrompt({ word: targetWord, knownCategoryPaths }),
+        schema: WordAnalysisSchema,
+        onStart: async (aiRecordId: string) => {
+          await this.upsertAiLink(targetWord, aiRecordId);
+        },
+        onDone: async (aiRecordId: string, content: string) => {
+          await this.adoptAnalysis(targetWord, content, aiRecordId);
+        },
+      });
+    } catch (err) {
+      this.logger.error('Error retrying failed dictionary word', err);
+    } finally {
+      this.isRetryingErrorWord = false;
+      await this.syncErrorRetryTimer().catch((err) => {
+        this.logger.error('syncErrorRetryTimer after retry failed', err);
+      });
+    }
+  }
 
   normalizeWord(word: string) {
     return word?.trim().toLowerCase() || '';
@@ -1033,10 +1148,15 @@ class DictionaryController {
       schema: WordAnalysisSchema,
       res,
       onStart: async (aiRecordId: string) => {
+        this.dictionaryService.resetErrorRetryTimerIfActive();
         await this.dictionaryService.upsertAiLink(word, aiRecordId);
       },
       onDone: async (aiRecordId: string, content: string) => {
         await this.dictionaryService.adoptAnalysis(word, content, aiRecordId);
+        await this.dictionaryService.syncErrorRetryTimer();
+      },
+      onError: () => {
+        this.dictionaryService.scheduleErrorRetryTimer(false);
       },
     });
     // 查过的词视为已学，从待学列表移除（失败不影响查询结果）

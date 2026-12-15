@@ -213,3 +213,67 @@ describe('DictionaryService categories', () => {
     });
   });
 });
+
+describe('DictionaryService error retry scheduler', () => {
+  const Service = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, DictionaryModule)
+    .find((provider: any) => provider !== AiService);
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('picks the earliest error word, retries one, and cancels when none remain', async () => {
+    jest.useFakeTimers();
+    let records = [
+      { _id: 'rec-done', status: 'done' },
+      { _id: 'rec-err-1', status: 'error' },
+      { _id: 'rec-err-2', status: 'error' },
+    ];
+    const rows = [
+      { word: 'okword', aiRecordId: 'rec-done', createdAt: new Date('2026-01-01T00:00:00Z') },
+      { word: 'firsterr', aiRecordId: 'rec-err-1', createdAt: new Date('2026-01-02T00:00:00Z') },
+      { word: 'seconderr', aiRecordId: 'rec-err-2', createdAt: new Date('2026-01-03T00:00:00Z') },
+    ];
+    const dictionaryModel = {
+      find: jest.fn(() => ({ sort: () => ({ lean: async () => rows }) })),
+      findOneAndUpdate: jest.fn(async () => ({})),
+      updateOne: jest.fn(async () => ({})),
+    };
+    const aiService = {
+      getRecordStatuses: jest.fn(async () => records),
+      getRecords: jest.fn(async () => []),
+      runHeadless: jest.fn(async () => {
+        // 模拟 firsterr 和 seconderr 均已修复，之后无 error 词
+        records = [
+          { _id: 'rec-done', status: 'done' },
+          { _id: 'rec-err-1', status: 'done' },
+          { _id: 'rec-err-2', status: 'done' },
+        ];
+        return 'new-rec';
+      }),
+    };
+    const service = new Service(dictionaryModel, {} as any, aiService);
+
+    expect(await service.findEarliestErrorWord()).toBe('firsterr');
+
+    service.scheduleErrorRetryTimer(false);
+    expect(service.hasErrorRetryTimer()).toBe(true);
+
+    // 手动查词触发重设：59 分钟时不应执行，推迟到重设后的 1 小时
+    jest.advanceTimersByTime(59 * 60 * 1000);
+    service.resetErrorRetryTimerIfActive();
+    jest.advanceTimersByTime(2 * 60 * 1000);
+    expect(aiService.runHeadless).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(58 * 60 * 1000);
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+
+    expect(aiService.runHeadless).toHaveBeenCalledTimes(1);
+    expect(aiService.runHeadless).toHaveBeenCalledWith(expect.objectContaining({
+      question: 'firsterr',
+    }));
+    expect(service.hasErrorRetryTimer()).toBe(false);
+  });
+});

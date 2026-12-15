@@ -111,6 +111,8 @@ export type AiStreamHooks = {
   onStart?: (recordId: string) => Promise<void> | void;
   /** 生成结束、写入记录之后、把 done 事件发给客户端之前 */
   onDone?: (recordId: string, content: string) => Promise<void> | void;
+  /** 生成失败、写入 error 状态之后触发 */
+  onError?: (recordId: string, error: string) => Promise<void> | void;
 };
 export type AiRequest = {
   recordId?: string;
@@ -355,6 +357,7 @@ export class AiService {
     temperature?: number;
     schema?: object;
     onDone?: AiStreamHooks['onDone'];
+    onError?: AiStreamHooks['onError'];
   } & AiStreamModelParams) {
     const { recordId } = params;
     const maxAttempts = 3;
@@ -419,6 +422,7 @@ export class AiService {
               errorType: chunk.errorType,
               status: 'error',
             });
+            await this.invokeOnError(params.onError, recordId, chunk.error);
             this.releaseEmitter(recordId);
             return;
           }
@@ -480,6 +484,7 @@ export class AiService {
           errorType,
           status: 'error',
         });
+        await this.invokeOnError(params.onError, recordId, err.message || 'AI failed');
         this.releaseEmitter(recordId);
         return;
       }
@@ -622,6 +627,46 @@ export class AiService {
       temperature: params.temperature,
       schema: params.schema,
       onDone: params.onDone,
+      onError: params.onError,
+    });
+    return recordId;
+  }
+
+  /** 后台无头执行一次 AI 生成（不依赖 HTTP Response），用于定时重试等后台任务 */
+  async runHeadless(
+    params: Omit<AiRequest, 'res' | 'recordId' | 'regenerate'>,
+  ): Promise<string> {
+    if (!params.prompt || !params.bizId) {
+      throw new BadRequestException('bizId and prompt are required');
+    }
+    const provider = params.modelId || 'gemini';
+    if (provider !== 'gemini' && provider !== 'deepseek') {
+      throw new BadRequestException('Unsupported AI provider');
+    }
+    const modelId = MODEL_IDS[provider];
+    const record = await this.aiRecordModel.create({
+      sessionId: params.sessionId || randomUUID(),
+      userId: params.userId,
+      bizId: params.bizId,
+      provider,
+      modelId,
+      question: params.question,
+      prompt: params.prompt,
+      content: '',
+      status: 'connecting',
+    });
+    const recordId = String(record._id);
+    await params.onStart?.(recordId);
+    await this.runGeneration({
+      recordId,
+      provider,
+      modelId: record.modelId,
+      prompt: params.prompt,
+      userId: record.userId,
+      temperature: params.temperature,
+      schema: params.schema,
+      onDone: params.onDone,
+      onError: params.onError,
     });
     return recordId;
   }
@@ -639,6 +684,19 @@ export class AiService {
     }
   }
 
+  private async invokeOnError(
+    onError: AiStreamHooks['onError'],
+    recordId: string,
+    errorMsg: string,
+  ) {
+    if (!onError) return;
+    try {
+      await onError(recordId, errorMsg);
+    } catch (error) {
+      this.logger.error(error);
+    }
+  }
+
   async getRecord(_id: string) {
     if (!isValidObjectId(_id)) return null;
     return this.aiRecordModel.findById(_id).lean();
@@ -647,6 +705,15 @@ export class AiService {
   async getRecords(recordIds: string[]) {
     return this.aiRecordModel
       .find({ _id: { $in: recordIds.filter(isValidObjectId) } })
+      .lean();
+  }
+
+  async getRecordStatuses(recordIds: string[]) {
+    return this.aiRecordModel
+      .find(
+        { _id: { $in: recordIds.filter(isValidObjectId) } },
+        { _id: 1, status: 1 },
+      )
       .lean();
   }
 }
