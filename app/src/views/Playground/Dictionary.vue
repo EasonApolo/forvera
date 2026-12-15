@@ -954,7 +954,7 @@ onUnmounted(() => {
         <div v-if="categoryTree.length" ref="categoryColumnsRef" class="category-columns">
           <div
             v-for="(column, columnIndex) in categoryColumns"
-            :key="columnIndex"
+            :key="selectedCategoryPath.slice(0, columnIndex).join('/') || '__root__'"
             class="category-column"
           >
             <div
@@ -1215,7 +1215,7 @@ onUnmounted(() => {
     color: var(--text);
     font-size: 13px;
     line-height: 18px;
-    transition: 0.15s ease;
+    -webkit-tap-highlight-color: transparent;
 
     .label {
       min-width: 0;
