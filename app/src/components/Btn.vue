@@ -28,6 +28,7 @@ const formatBytes = (bytes?: number) => {
     class="button"
     :class="{
       primary: props.type == 'primary',
+      warning: props.type == 'warning',
       danger: props.type == 'danger',
       small: props.small || props.size === 'small',
       downloading: props.downloadProgress !== undefined,
@@ -200,6 +201,14 @@ const formatBytes = (bytes?: number) => {
   background-color: var(--primary-color);
   &:hover {
     background-color: var(--primary-color);
+  }
+}
+
+.warning {
+  color: white;
+  background-color: #e6a23c;
+  &:hover {
+    background-color: #ebb563;
   }
 }
 

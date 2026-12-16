@@ -12,10 +12,13 @@ import Text from '@/components/Text.vue'
 import { request } from '@/utils/request'
 import { fixMojibake } from '@/utils/common'
 import { ip } from '@/config'
-import { calculateWordProficiency, type DictionaryDefinition, type DictionaryRecord, type DictionaryWordAnalysis } from 'shared/types/dictionary'
+import { calculateWordProficiency, calculateWordProficiencyTimeline, type DictionaryDefinition, type DictionaryProficiencyStep, type DictionaryRecord, type DictionaryReviewAction, type DictionaryReviewLog, type DictionaryWordAnalysis } from 'shared/types/dictionary'
 import BottomNavBar from '@/components/layout/BottomNavBar.vue'
 import Modal from '@/components/Modal.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
+import RollingNumber from '@/components/RollingNumber.vue'
+import CircleBtn from '@/components/CircleBtn.vue'
+import ExpandableChipList from '@/components/ExpandableChipList.vue'
 import { useToastStore } from '@/store/toast'
 import { useUserStore } from '@/store/user'
 import { storeToRefs } from 'pinia'
@@ -64,10 +67,7 @@ type CategoryWord = {
   wordLower: string
   createdAt?: string
   updatedAt?: string
-  lastAction?: 'remember' | 'forget' | null
-  lastReviewedAt?: string
-  rememberCount?: number
-  forgetCount?: number
+  reviewCount?: number
   proficiency?: number
 }
 type CategoryNode = {
@@ -136,8 +136,7 @@ const navItems = computed(() => {
     items.push({ key: 'action', label: '查询', active: currentTab.value === 'action' })
   }
   if (pageMode.value === 'word' && !loading.value && !analysisError.value && result.value) {
-    items.push({ key: 'remember', label: '记住', active: sessionAction.value === 'remember' })
-    items.push({ key: 'forgot', label: '又忘了😭', active: sessionAction.value === 'forget' })
+    items.push({ key: 'proficiency', label: '熟练度', active: showProficiencyModal.value })
   }
   return items
 })
@@ -185,8 +184,7 @@ type AllWord = {
   word: string
   createdAt: number
   updatedAt: number
-  rememberCount: number
-  forgetCount: number
+  reviewCount: number
   proficiency: number
 }
 
@@ -199,15 +197,10 @@ const allWords = computed(() => {
     for (const item of node.words) {
       const createdAt = item.createdAt ? Date.parse(item.createdAt) : (item.updatedAt ? Date.parse(item.updatedAt) : 0)
       const updatedAt = item.updatedAt ? Date.parse(item.updatedAt) : 0
-      const rememberCount = Number(item.rememberCount) || 0
-      const forgetCount = Number(item.forgetCount) || 0
+      const reviewCount = Number(item.reviewCount) || 0
       const proficiency = typeof item.proficiency === 'number'
         ? item.proficiency
         : calculateWordProficiency({
-            rememberCount,
-            forgetCount,
-            lastAction: item.lastAction,
-            lastReviewedAt: item.lastReviewedAt,
             createdAt: item.createdAt || item.updatedAt,
           })
       const prev = unique.get(item.wordLower)
@@ -216,8 +209,7 @@ const allWords = computed(() => {
           word: item.word,
           createdAt: Number.isFinite(createdAt) ? createdAt : 0,
           updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
-          rememberCount: Math.max(prev?.rememberCount || 0, rememberCount),
-          forgetCount: Math.max(prev?.forgetCount || 0, forgetCount),
+          reviewCount: Math.max(prev?.reviewCount || 0, reviewCount),
           proficiency,
         })
       }
@@ -228,38 +220,24 @@ const allWords = computed(() => {
 })
 
 const allWordMode = ref<'recent' | 'memory' | 'all'>('recent')
-const displayLimit = ref(200)
 
 watch(allWordMode, () => {
-  displayLimit.value = 200
   if (allWordsListRef.value) allWordsListRef.value.scrollTop = 0
 })
-
-const handleAllWordsScroll = (event: Event) => {
-  if (allWordMode.value === 'all') return
-  const el = event.target as HTMLElement | null
-  if (!el) return
-  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80 && displayLimit.value < allWords.value.length) {
-    displayLimit.value += 200
-  }
-}
 
 const recentWords = computed(() =>
   [...allWords.value]
     .sort((a, b) => b.createdAt - a.createdAt || a.word.localeCompare(b.word, 'en'))
-    .slice(0, displayLimit.value),
+    .map((item) => item.word),
 )
 
 const memoryWords = computed(() =>
-  [...allWords.value]
-    .sort(
-      (a, b) =>
-        a.proficiency - b.proficiency ||
-        b.forgetCount - a.forgetCount ||
-        a.createdAt - b.createdAt ||
-        a.word.localeCompare(b.word, 'en'),
-    )
-    .slice(0, displayLimit.value),
+  [...allWords.value].sort(
+    (a, b) =>
+      a.proficiency - b.proficiency ||
+      a.createdAt - b.createdAt ||
+      a.word.localeCompare(b.word, 'en'),
+  ),
 )
 
 const PROFICIENCY_BUCKETS = [
@@ -271,14 +249,14 @@ const PROFICIENCY_BUCKETS = [
 ]
 
 const memoryWordGroups = computed(() => {
-  const groups: Array<{ label: string; words: AllWord[] }> = PROFICIENCY_BUCKETS.map((b) => ({
+  const groups: Array<{ label: string; words: string[] }> = PROFICIENCY_BUCKETS.map((b) => ({
     label: b.label,
     words: [],
   }))
   for (const item of memoryWords.value) {
     const idx = PROFICIENCY_BUCKETS.findIndex((b) => item.proficiency >= b.min && item.proficiency <= b.max)
     const target = groups[idx >= 0 ? idx : 0]
-    target.words.push(item)
+    target.words.push(item.word)
   }
   return groups.filter((g) => g.words.length > 0)
 })
@@ -317,7 +295,7 @@ const jumpToLetter = (letter: string) => {
   const target = listEl.querySelector(`[data-letter="${letter}"]`) as HTMLElement | null
   if (!target) return
   listEl.scrollTo({
-    top: target.offsetTop - listEl.offsetTop,
+    top: target.getBoundingClientRect().top - listEl.getBoundingClientRect().top + listEl.scrollTop,
     behavior: 'smooth',
   })
 }
@@ -487,14 +465,11 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
     streamText.value = ''
     streamModelId.value = ''
     if (!isRegenerate) {
-      rememberCount.value = 0
-      forgetCount.value = 0
-      lastAction.value = null
-      lastReviewedAt.value = null
+      reviewLogs.value = []
+      wordFirstCompletedAt.value = null
       wordCreatedAt.value = null
-      initialLastAction.value = null
-      initialLastReviewedAt.value = null
-      sessionAction.value = null
+      showProficiencyModal.value = false
+      expandedDateKeys.value = {}
     }
   }
 
@@ -629,25 +604,43 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
   }
 }
 
-const rememberCount = ref(0)
-const forgetCount = ref(0)
-const lastAction = ref<'remember' | 'forget' | null>(null)
-const lastReviewedAt = ref<string | null>(null)
+const reviewLogs = ref<DictionaryReviewLog[]>([])
+const wordFirstCompletedAt = ref<string | null>(null)
 const wordCreatedAt = ref<string | null>(null)
-const initialLastAction = ref<'remember' | 'forget' | null>(null)
-const initialLastReviewedAt = ref<string | null>(null)
-const sessionAction = ref<'remember' | 'forget' | null>(null)
+const showProficiencyModal = ref(false)
+const expandedDateKeys = ref<Record<string, boolean>>({})
 const reviewing = ref(false)
 
-const currentProficiency = computed(() =>
-  calculateWordProficiency({
-    rememberCount: rememberCount.value,
-    forgetCount: forgetCount.value,
-    lastAction: lastAction.value,
-    lastReviewedAt: lastReviewedAt.value,
+const toggleStepDate = (at: string) => {
+  expandedDateKeys.value = {
+    ...expandedDateKeys.value,
+    [at]: !expandedDateKeys.value[at],
+  }
+}
+
+const proficiencyTimeline = computed(() =>
+  calculateWordProficiencyTimeline({
+    reviewLogs: reviewLogs.value,
+    firstCompletedAt: wordFirstCompletedAt.value,
     createdAt: wordCreatedAt.value,
   }),
 )
+
+const currentProficiency = computed(() => proficiencyTimeline.value.proficiency)
+const reviewHistorySteps = computed(() => proficiencyTimeline.value.steps)
+const wordBaseDate = computed(() => wordFirstCompletedAt.value || wordCreatedAt.value || '')
+
+const REVIEW_ACTION_LABELS: Record<DictionaryReviewAction, string> = {
+  remember: '真记住了！',
+  vague: '好像记得😖',
+  forgot: '完全忘了😭',
+}
+
+const formatReviewDate = (iso: string) => {
+  const d = new Date(iso)
+  if (!Number.isFinite(d.getTime())) return ''
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
 
 const loadWordStats = async (targetWord: string) => {
   const q = `${targetWord || ''}`.trim()
@@ -655,72 +648,69 @@ const loadWordStats = async (targetWord: string) => {
   try {
     const res = await request('dictionary/stats', 'get', { word: q }, { withCredentials: false })
     if (word.value.trim().toLowerCase() === q.toLowerCase() || result.value?.word?.toLowerCase() === q.toLowerCase()) {
-      rememberCount.value = Number(res?.rememberCount) || 0
-      forgetCount.value = Number(res?.forgetCount) || 0
-      lastAction.value = res?.lastAction === 'remember' || res?.lastAction === 'forget' ? res.lastAction : null
-      lastReviewedAt.value = res?.lastReviewedAt || null
+      reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : []
+      wordFirstCompletedAt.value = res?.firstCompletedAt || null
       wordCreatedAt.value = res?.createdAt || null
-      if (sessionAction.value === null) {
-        initialLastAction.value = lastAction.value
-        initialLastReviewedAt.value = lastReviewedAt.value
-      }
     }
   } catch {
     // ignore stats fetch failure
   }
 }
 
-const handleReviewAction = async (action: 'remember' | 'forget') => {
+const handleReviewAction = async (action: DictionaryReviewAction) => {
   const target = (result.value?.word || word.value || '').trim()
   if (!target || reviewing.value) return
 
-  const prevAction = sessionAction.value
-  let nextAction: 'remember' | 'forget' | null = action
-  let rememberDelta = 0
-  let forgetDelta = 0
-  let restoreLastReviewedAt: string | null | undefined
-  let restoreLastAction: 'remember' | 'forget' | null | undefined
-
-  if (prevAction === action) {
-    nextAction = null
-    if (action === 'remember') rememberDelta = -1
-    else forgetDelta = -1
-    restoreLastReviewedAt = initialLastReviewedAt.value
-    restoreLastAction = initialLastAction.value
-  } else {
-    if (prevAction === 'remember') rememberDelta -= 1
-    if (prevAction === 'forget') forgetDelta -= 1
-    if (action === 'remember') rememberDelta += 1
-    else forgetDelta += 1
-  }
-
   reviewing.value = true
   try {
-    const payload: Record<string, any> = {
-      word: target,
-      rememberDelta,
-      forgetDelta,
-    }
-    if (restoreLastReviewedAt !== undefined) {
-      payload.restoreLastReviewedAt = restoreLastReviewedAt
-    }
-    if (restoreLastAction !== undefined) {
-      payload.restoreLastAction = restoreLastAction
-    }
-    const res = await request('dictionary/review', 'post', payload, { withCredentials: false })
-    rememberCount.value = Number(res?.rememberCount) || 0
-    forgetCount.value = Number(res?.forgetCount) || 0
-    lastAction.value = res?.lastAction === 'remember' || res?.lastAction === 'forget' ? res.lastAction : null
-    lastReviewedAt.value = res?.lastReviewedAt || null
+    const res = await request(
+      'dictionary/review',
+      'post',
+      {
+        word: target,
+        action,
+      },
+      { withCredentials: false },
+    )
+    reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : []
+    wordFirstCompletedAt.value = res?.firstCompletedAt || wordFirstCompletedAt.value
     wordCreatedAt.value = res?.createdAt || wordCreatedAt.value
-    sessionAction.value = nextAction
+    showProficiencyModal.value = false
     toastStore.showToast({
-      content: nextAction === null ? '已取消记录' : nextAction === 'remember' ? '已记录：记住' : '已记录：又忘了',
+      content: `已记录：${REVIEW_ACTION_LABELS[action]}`,
       type: 'OK',
     })
     void loadCategoryGroups()
   } catch {
     toastStore.showToast({ content: '记录失败', type: 'ERR' })
+  } finally {
+    reviewing.value = false
+  }
+}
+
+const deleteReviewStep = async (step: DictionaryProficiencyStep) => {
+  const target = (result.value?.word || word.value || '').trim()
+  if (!target || reviewing.value) return
+  if (!window.confirm('确认删除这条复习记录吗？')) return
+
+  reviewing.value = true
+  try {
+    const res = await request(
+      'dictionary/review/delete',
+      'post',
+      {
+        word: target,
+        at: step.at,
+      },
+      { withCredentials: false },
+    )
+    reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : []
+    wordFirstCompletedAt.value = res?.firstCompletedAt || wordFirstCompletedAt.value
+    wordCreatedAt.value = res?.createdAt || wordCreatedAt.value
+    toastStore.showToast({ content: '已删除记录', type: 'OK' })
+    void loadCategoryGroups()
+  } catch {
+    toastStore.showToast({ content: '删除失败', type: 'ERR' })
   } finally {
     reviewing.value = false
   }
@@ -790,16 +780,12 @@ const handleSelectNav = (key: string) => {
   if (key === 'list') {
     currentTab.value = 'list'
     showSearchPanel.value = false
-    sessionAction.value = null
+    showProficiencyModal.value = false
     void router.push({ name: 'dictionary' })
     return
   }
-  if (key === 'remember') {
-    void handleReviewAction('remember')
-    return
-  }
-  if (key === 'forgot') {
-    void handleReviewAction('forget')
+  if (key === 'proficiency') {
+    showProficiencyModal.value = true
   }
 }
 
@@ -938,8 +924,8 @@ onUnmounted(() => {
             v-if="pageMode === 'word' && word && !loading && !analysisError && result"
             class="forget-stats"
           >
-            熟练度 <span class="forget-count-num">{{ currentProficiency }}%</span>
-            <span class="stats-detail">（记{{ rememberCount }} 忘{{ forgetCount }}）</span>
+            熟练度 <RollingNumber class="forget-count-num" :value="currentProficiency" suffix="%" />
+            <span class="stats-detail">（复习{{ reviewLogs.length }}次）</span>
           </span>
           <Btn v-if="pageMode === 'word' && word && !loading && isAdmin" small @click="requery"
             >重新查询</Btn
@@ -1001,29 +987,22 @@ onUnmounted(() => {
           </div>
         </template>
         <div class="all-words-body" :class="{ 'with-index': allWordMode === 'all' && allWordCount }">
-          <div ref="allWordsListRef" class="all-words-list" @scroll="handleAllWordsScroll">
+          <div ref="allWordsListRef" class="all-words-list">
             <div v-if="!allWordCount" class="category-empty">no result</div>
             <template v-else-if="allWordMode === 'recent'">
-              <div class="word-chip" v-for="item in recentWords" :key="item.word" @click="goWord(item.word)">
-                {{ item.word }}
-              </div>
+              <ExpandableChipList :items="recentWords" :max-rows="5" @select="goWord" />
             </template>
             <template v-else-if="allWordMode === 'memory'">
-              <template v-for="group in memoryWordGroups" :key="group.label">
+              <div class="word-group" v-for="group in memoryWordGroups" :key="group.label">
                 <div class="letter-header">{{ group.label }}（{{ group.words.length }}）</div>
-                <div class="word-chip" v-for="item in group.words" :key="item.word" @click="goWord(item.word)">
-                  <span>{{ item.word }}</span>
-                  <span class="chip-count">{{ item.proficiency }}%</span>
-                </div>
-              </template>
+                <ExpandableChipList :items="group.words" :max-rows="2" @select="goWord" />
+              </div>
             </template>
             <template v-else>
-              <template v-for="group in allWordGroups" :key="group.letter">
+              <div class="word-group" v-for="group in allWordGroups" :key="group.letter">
                 <div class="letter-header" :data-letter="group.letter">{{ group.letter }}</div>
-                <div class="word-chip" v-for="item in group.words" :key="item" @click="goWord(item)">
-                  {{ item }}
-                </div>
-              </template>
+                <ExpandableChipList :items="group.words" :max-rows="3" @select="goWord" />
+              </div>
             </template>
           </div>
           <div v-if="allWordMode === 'all' && allWordCount" class="alphabet-index">
@@ -1161,17 +1140,64 @@ onUnmounted(() => {
   >
     是否查询「{{ pendingQueryWord }}」？
   </Modal>
-  <BottomNavBar :items="navItems" @select="handleSelectNav">
-    <template #item-remember>
-      <span class="nav-remember">
-        <span class="nav-remember-main">记住</span>
-        <span class="nav-remember-sub">(这次一定)</span>
-      </span>
-    </template>
-    <template #item-forgot>
-      <span class="nav-forgot">又忘了😭</span>
-    </template>
-  </BottomNavBar>
+  <Modal
+    :show="showProficiencyModal"
+    @update:show="showProficiencyModal = $event"
+    :max-width="460"
+    :hideFooter="true"
+    :placement="'bottom'"
+    :blur-backdrop="false"
+  >
+    <div class="proficiency-modal">
+      <div class="proficiency-history">
+        <div v-if="wordBaseDate" class="history-item is-init">
+          <span class="history-left">
+            <span class="history-date">{{ formatReviewDate(wordBaseDate) }}</span>
+            <span class="history-action">创建</span>
+          </span>
+          <span class="history-right">
+            <span class="history-proficiency">60%</span>
+          </span>
+        </div>
+        <div
+          v-for="step in reviewHistorySteps"
+          :key="step.at"
+          class="history-item"
+          :class="`is-${step.action}`"
+        >
+          <span class="history-left">
+            <span
+              class="history-days clickable"
+              @click="toggleStepDate(step.at)"
+            >
+              {{ expandedDateKeys[step.at] ? formatReviewDate(step.at) : `第 ${step.daysSinceFirst} 天` }}
+            </span>
+            <span class="history-action">{{ REVIEW_ACTION_LABELS[step.action] }}</span>
+          </span>
+          <span class="history-right">
+            <span class="history-proficiency">
+              {{ step.proficiencyAfter }}%
+              <span v-if="step.delta > 0" class="arrow up">↑</span>
+              <span v-else-if="step.delta < 0" class="arrow down">↓</span>
+            </span>
+            <CircleBtn
+              class="history-delete-btn"
+              icon="close"
+              :size="18"
+              :font-size="11"
+              @click="deleteReviewStep(step)"
+            />
+          </span>
+        </div>
+      </div>
+      <div class="proficiency-actions">
+        <Btn type="primary" :disabled="reviewing" @click="handleReviewAction('remember')">真记住了！</Btn>
+        <Btn :disabled="reviewing" @click="handleReviewAction('vague')">好像记得😖</Btn>
+        <Btn type="warning" :disabled="reviewing" @click="handleReviewAction('forgot')">完全忘了😭</Btn>
+      </div>
+    </div>
+  </Modal>
+  <BottomNavBar :items="navItems" @select="handleSelectNav" />
 </template>
 
 <style lang="less" scoped>
@@ -1294,46 +1320,22 @@ onUnmounted(() => {
   min-width: 0;
   text-align: left;
   display: flex;
-  flex-wrap: wrap;
-  align-content: flex-start;
-  gap: 0.35rem 0.45rem;
+  flex-direction: column;
+  gap: 0.55rem;
   max-height: 22rem;
   overflow-y: auto;
 
+  .word-group {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
   .letter-header {
-    flex: 1 0 100%;
     font-size: 12px;
     font-weight: bold;
     color: var(--text-secondary);
-    margin-top: 0.35rem;
-
-    &:first-child {
-      margin-top: 0;
-    }
-  }
-
-  .word-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-    padding: 0.2rem 0.5rem;
-    border-radius: 6px;
-    background: var(--bg);
-    color: var(--text);
-    font-size: 13px;
-    line-height: 18px;
-    cursor: pointer;
-    transition: 0.15s ease;
-
-    &:hover {
-      color: var(--primary-color);
-    }
-
-    .chip-count {
-      font-size: 11px;
-      color: var(--text-secondary);
-      font-weight: 600;
-    }
   }
 }
 
@@ -1388,8 +1390,152 @@ onUnmounted(() => {
   }
 }
 
-.nav-forgot {
-  font-size: 13px;
+.proficiency-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.proficiency-history {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 15rem;
+  overflow-y: auto;
+  text-align: left;
+
+  .history-item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.6rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-light);
+    background: var(--bg);
+    font-size: 13px;
+
+    &.is-init {
+      background: var(--bg);
+      border-color: var(--border-light);
+    }
+
+    &.is-remember {
+      background: rgba(66, 185, 131, 0.08);
+      border-color: rgba(66, 185, 131, 0.22);
+    }
+
+    &.is-vague {
+      background: rgba(217, 155, 38, 0.08);
+      border-color: rgba(217, 155, 38, 0.22);
+    }
+
+    &.is-forgot {
+      background: rgba(214, 79, 79, 0.08);
+      border-color: rgba(214, 79, 79, 0.22);
+    }
+  }
+
+  .history-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .history-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex: 0 0 auto;
+  }
+
+  .history-date {
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .history-days {
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+
+    &.clickable {
+      cursor: pointer;
+      user-select: none;
+
+      &:hover {
+        color: var(--primary-color);
+      }
+    }
+  }
+
+  .history-action {
+    font-weight: normal;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .history-delete-btn {
+    flex: 0 0 auto;
+  }
+
+  .history-proficiency {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+
+    .arrow {
+      margin-left: 2px;
+
+      &.up {
+        color: var(--primary-color);
+      }
+
+      &.down {
+        color: #d64f4f;
+      }
+    }
+  }
+}
+
+.proficiency-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+
+  & > * {
+    width: fit-content;
+    flex: 0 0 auto;
+  }
+}
+
+:root.dark .proficiency-history .history-item {
+  &.is-remember {
+    background: rgba(66, 185, 131, 0.12);
+    border-color: rgba(66, 185, 131, 0.26);
+  }
+
+  &.is-vague {
+    background: rgba(217, 155, 38, 0.12);
+    border-color: rgba(217, 155, 38, 0.26);
+  }
+
+  &.is-forgot {
+    background: rgba(214, 79, 79, 0.12);
+    border-color: rgba(214, 79, 79, 0.26);
+  }
 }
 
 .nav-remember {

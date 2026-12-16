@@ -86,53 +86,146 @@ export interface AnalyzeWordResponse {
   recordId: string | null
 }
 
+export type DictionaryReviewAction = 'remember' | 'vague' | 'forgot'
+
+export interface DictionaryReviewLog {
+  action: DictionaryReviewAction
+  at: string | number | Date
+  daysSinceFirst?: number
+}
+
 export interface WordProficiencyInput {
-  rememberCount?: number | null
-  forgetCount?: number | null
-  lastAction?: 'remember' | 'forget' | null
-  lastReviewedAt?: string | number | Date | null
+  reviewLogs?: DictionaryReviewLog[] | null
+  firstCompletedAt?: string | number | Date | null
   createdAt?: string | number | Date | null
   now?: number
 }
 
-/**
- * 基于艾宾浩斯遗忘曲线的单词熟练度（0~100）：
- * 1. 基础掌握度 M = (1.6 * R + 0.3) / (1.6 * R + 2.0 * F + 1.0)
- *    - 记住权重更高（R=1 即约 73%，新词 30%）
- *    - 若曾记住又忘记（R > 0 && F > 0），施加遗忘惩罚 * 0.85^min(F, 3)
- *    - 若最近一次操作是「又忘了」（先记住再忘记），额外施加 * 0.60 重惩罚
- * 2. 记忆稳定性 S（天）= min(3650, 7 * 2.1^min(R, 12) / (1 + 1.2 * F)) * (回退惩罚 ? 0.5 : 1)
- * 3. 时间衰减 R(t) = exp(-t / S)，其中 t 为距上次复习（无复习则距创建时间）的天数
- * 4. 熟练度 = round(100 * M * R(t))
- */
-export function calculateWordProficiency(input: WordProficiencyInput): number {
-  const r = Math.max(0, Number(input.rememberCount) || 0)
-  const f = Math.max(0, Number(input.forgetCount) || 0)
-  const now = input.now ?? Date.now()
+const INITIAL_PROFICIENCY = 60
+const INITIAL_STABILITY_DAYS = 10
 
-  const parseTs = (v: WordProficiencyInput['lastReviewedAt']): number => {
-    if (!v) return 0
-    if (typeof v === 'number') return Number.isFinite(v) ? v : 0
-    if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : 0
-    const parsed = Date.parse(v)
-    return Number.isFinite(parsed) ? parsed : 0
+function parseTimestamp(v: string | number | Date | null | undefined): number {
+  if (!v) return 0
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0
+  if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : 0
+  const parsed = Date.parse(v)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+export interface DictionaryProficiencyStep {
+  action: DictionaryReviewAction
+  at: string
+  daysSinceFirst: number
+  proficiencyBefore: number
+  proficiencyAfter: number
+  delta: number
+}
+
+export interface WordProficiencyTimelineResult {
+  proficiency: number
+  steps: DictionaryProficiencyStep[]
+}
+
+/**
+ * 基于复习流水（操作类型 + 时间间隔）与艾宾浩斯遗忘曲线计算单词熟练度（0~100）及每一步变化明细：
+ * - 新词默认熟练度 60，初始稳定性 10 天
+ * - 时间衰减：每经过整天 Δd，P = P * exp(-(Δd * decaySpeed) / S)
+ *   - 最近连续 2 次及以上「真记住了！」：decaySpeed = 1/10（极慢衰减）
+ *   - 最近 1 次为「真记住了！」：decaySpeed = 1/3（慢速衰减）
+ *   - 其他情况（新词 / 好像记得 / 完全忘了）：decaySpeed = 1（正常衰减）
+ * - 真记住了！(remember)：大幅拉升 P = P + (100 - P) * 0.89（如 10 -> 90），间隔越久稳定性增益越大
+ * - 好像记得 (vague)：低熟练度(<65)拉升至 ~70（如 10 -> 70），高熟练度(>=65)则惩罚下降至 *0.625（如 80 -> 50）
+ * - 完全忘了 (forgot)：大幅惩罚 P = max(1, min(15, P * 0.11))（如 90 -> 10），稳定性大幅缩减
+ */
+export function calculateWordProficiencyTimeline(
+  input: WordProficiencyInput,
+): WordProficiencyTimelineResult {
+  const now = input.now ?? Date.now()
+  const baseTs =
+    parseTimestamp(input.firstCompletedAt) || parseTimestamp(input.createdAt) || now
+
+  let proficiency = INITIAL_PROFICIENCY
+  let stability = INITIAL_STABILITY_DAYS
+  let consecutiveRemember = 0
+  let prevTs = baseTs
+  const steps: DictionaryProficiencyStep[] = []
+
+  const getDecaySpeed = () =>
+    consecutiveRemember >= 2 ? 0.1 : consecutiveRemember === 1 ? 1 / 3 : 1
+
+  const logs = Array.isArray(input.reviewLogs)
+    ? [...input.reviewLogs]
+        .map((log) => ({
+          action: log.action,
+          ts: parseTimestamp(log.at),
+          daysSinceFirst: log.daysSinceFirst,
+        }))
+        .filter((log) => log.ts > 0)
+        .sort((a, b) => a.ts - b.ts)
+    : []
+
+  for (const log of logs) {
+    const elapsedDays = Math.max(0, Math.floor((log.ts - prevTs) / 86400000))
+    if (elapsedDays > 0) {
+      proficiency = proficiency * Math.exp(-(elapsedDays * getDecaySpeed()) / stability)
+    }
+    const proficiencyBefore = Math.max(0, Math.min(100, Math.round(proficiency)))
+
+    if (log.action === 'remember') {
+      proficiency = proficiency + (100 - proficiency) * 0.89
+      consecutiveRemember += 1
+      if (elapsedDays >= 1) {
+        const spacingBonus = 1.8 + 0.5 * Math.min(1, elapsedDays / stability)
+        stability = Math.min(3650, stability * spacingBonus)
+      } else {
+        stability = Math.min(3650, stability * 1.15)
+      }
+    } else if (log.action === 'vague') {
+      consecutiveRemember = 0
+      if (proficiency < 65) {
+        proficiency = Math.min(72, proficiency + (77 - proficiency) * 0.89)
+        if (elapsedDays >= 1) {
+          stability = Math.min(3650, stability * 1.2)
+        }
+      } else {
+        proficiency = Math.max(45, proficiency * 0.625)
+        stability = Math.max(2, stability * 0.75)
+      }
+    } else if (log.action === 'forgot') {
+      consecutiveRemember = 0
+      proficiency = Math.max(1, Math.min(15, proficiency * 0.11))
+      stability = Math.max(2, stability * 0.35)
+    }
+
+    const proficiencyAfter = Math.max(0, Math.min(100, Math.round(proficiency)))
+    steps.push({
+      action: log.action,
+      at: new Date(log.ts).toISOString(),
+      daysSinceFirst: Math.max(
+        0,
+        typeof log.daysSinceFirst === 'number'
+          ? log.daysSinceFirst
+          : Math.floor((log.ts - baseTs) / 86400000),
+      ),
+      proficiencyBefore,
+      proficiencyAfter,
+      delta: proficiencyAfter - proficiencyBefore,
+    })
+
+    prevTs = log.ts
   }
 
-  const refTs = parseTs(input.lastReviewedAt) || parseTs(input.createdAt) || now
-  const elapsedDays = Math.max(0, Math.floor((now - refTs) / 86400000))
+  const tailDays = Math.max(0, Math.floor((now - prevTs) / 86400000))
+  if (tailDays > 0) {
+    proficiency = proficiency * Math.exp(-(tailDays * getDecaySpeed()) / stability)
+  }
 
-  const baseMastery = (1.6 * r + 0.3) / (1.6 * r + 2.0 * f + 1.0)
-  const hasRelapsed = r > 0 && f > 0
-  const isLatestForgetRelapse = hasRelapsed && input.lastAction === 'forget'
-  const relapseMasteryFactor =
-    (hasRelapsed ? Math.pow(0.85, Math.min(f, 3)) : 1) *
-    (isLatestForgetRelapse ? 0.6 : 1)
-  const mastery = baseMastery * relapseMasteryFactor
+  return {
+    proficiency: Math.max(0, Math.min(100, Math.round(proficiency))),
+    steps,
+  }
+}
 
-  const stability =
-    Math.min(3650, (7 * Math.pow(2.1, Math.min(r, 12))) / (1 + 1.2 * f)) *
-    (isLatestForgetRelapse ? 0.5 : 1)
-  const retention = Math.exp(-elapsedDays / Math.max(0.5, stability))
-
-  return Math.max(0, Math.min(100, Math.round(100 * mastery * retention)))
+export function calculateWordProficiency(input: WordProficiencyInput): number {
+  return calculateWordProficiencyTimeline(input).proficiency
 }

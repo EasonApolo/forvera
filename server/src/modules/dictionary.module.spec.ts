@@ -1,4 +1,5 @@
 import { MODULE_METADATA } from '@nestjs/common/constants';
+import { calculateWordProficiency } from 'shared/types/dictionary';
 import { AiService } from './ai.module';
 import { DictionaryModule } from './dictionary.module';
 
@@ -275,5 +276,128 @@ describe('DictionaryService error retry scheduler', () => {
       question: 'firsterr',
     }));
     expect(service.hasErrorRetryTimer()).toBe(false);
+  });
+});
+
+describe('calculateWordProficiency', () => {
+  const DAY = 86400000;
+
+  it('defaults a newly queried word to 60 and decays by whole days', () => {
+    const t0 = Date.UTC(2026, 0, 1);
+    expect(calculateWordProficiency({ firstCompletedAt: t0, now: t0 })).toBe(60);
+    expect(calculateWordProficiency({ firstCompletedAt: t0, now: t0 + DAY * 18 })).toBe(10);
+  });
+
+  it('applies expected boosts and penalties for remember, vague, and forgot', () => {
+    const t0 = Date.UTC(2026, 0, 1);
+    const t18 = t0 + DAY * 18; // 衰减到 ~10
+
+    // 从 ~10 触发真记住了 -> ~90
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [{ action: 'remember', at: t18 }],
+        now: t18,
+      }),
+    ).toBe(90);
+
+    // 从 ~10 触发好像记得 -> ~70
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [{ action: 'vague', at: t18 }],
+        now: t18,
+      }),
+    ).toBe(70);
+
+    // 处于 ~80 时触发好像记得 -> 掉到 ~50（1/3 慢衰减，9 天后到 ~80）
+    const tRemember = t0 + DAY;
+    const tHigh = tRemember + DAY * 9;
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [{ action: 'remember', at: tRemember }],
+        now: tHigh,
+      }),
+    ).toBe(81);
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [
+          { action: 'remember', at: tRemember },
+          { action: 'vague', at: tHigh },
+        ],
+        now: tHigh,
+      }),
+    ).toBe(50);
+
+    // 连续 2 次记住后按 1/10 速度极慢衰减：再过 30 天仍保持在 90+
+    const tSecondRemember = tRemember + DAY * 5;
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [
+          { action: 'remember', at: tRemember },
+          { action: 'remember', at: tSecondRemember },
+        ],
+        now: tSecondRemember + DAY * 30,
+      }),
+    ).toBeGreaterThanOrEqual(90);
+
+    // 从 ~90 触发完全忘了 -> ~10
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [
+          { action: 'remember', at: t18 },
+          { action: 'forgot', at: t18 },
+        ],
+        now: t18,
+      }),
+    ).toBe(10);
+  });
+});
+
+describe('DictionaryService reviewWord & deleteReviewLog', () => {
+  const Service = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, DictionaryModule)
+    .find((provider: any) => provider !== AiService);
+
+  it('overwrites same-day review logs and deletes a specific log entry', async () => {
+    let storedLogs: any[] = [];
+    const dictionaryModel = {
+      findOne: jest.fn(() => ({
+        lean: async () => ({
+          word: 'refute',
+          firstCompletedAt: new Date(Date.now() - 86400000 * 2),
+          reviewLogs: storedLogs,
+        }),
+      })),
+      findOneAndUpdate: jest.fn((_filter: any, update: any) => ({
+        lean: async () => {
+          storedLogs = update.$set.reviewLogs;
+          return {
+            word: 'refute',
+            firstCompletedAt: new Date(Date.now() - 86400000 * 2),
+            reviewLogs: storedLogs,
+          };
+        },
+      })),
+    };
+    const service = new Service(dictionaryModel, {} as any, {} as any);
+
+    // 当天第一次记录：好像记得
+    const res1 = await service.reviewWord('refute', { action: 'vague' });
+    expect(res1.reviewCount).toBe(1);
+    expect(res1.lastAction).toBe('vague');
+
+    // 当天第二次记录：真记住了！（应覆盖当天第一条）
+    const res2 = await service.reviewWord('refute', { action: 'remember' });
+    expect(res2.reviewCount).toBe(1);
+    expect(res2.lastAction).toBe('remember');
+
+    // 删除该条记录
+    const res3 = await service.deleteReviewLog('refute', res2.reviewLogs[0].at);
+    expect(res3.reviewCount).toBe(0);
+    expect(res3.lastAction).toBeNull();
   });
 });

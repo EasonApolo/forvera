@@ -21,6 +21,7 @@ import {
   calculateWordProficiency,
   DictionaryDTO,
   DictionaryRecord,
+  DictionaryReviewAction,
   DictionaryWordAnalysis,
 } from 'shared/types/dictionary';
 import { Response } from 'express';
@@ -35,9 +36,14 @@ interface DictionaryDocument extends Document {
   aiRecordId: string;
   rememberCount?: number;
   forgetCount?: number;
-  lastAction?: 'remember' | 'forget';
+  lastAction?: DictionaryReviewAction;
   lastReviewedAt?: Date;
   firstCompletedAt?: Date;
+  reviewLogs?: Array<{
+    action: DictionaryReviewAction;
+    at: Date;
+    daysSinceFirst: number;
+  }>;
   classificationPaths?: string[][];
   createdAt?: Date;
   updatedAt?: Date;
@@ -49,9 +55,20 @@ const DictionarySchema = new Schema<DictionaryDocument>(
     aiRecordId: { type: String, required: true, default: '' },
     rememberCount: { type: Number, default: 0 },
     forgetCount: { type: Number, default: 0 },
-    lastAction: { type: String, enum: ['remember', 'forget'] },
+    lastAction: { type: String, enum: ['remember', 'vague', 'forgot', 'forget'] },
     lastReviewedAt: { type: Date },
     firstCompletedAt: { type: Date },
+    reviewLogs: {
+      type: [
+        {
+          _id: false,
+          action: { type: String, enum: ['remember', 'vague', 'forgot'], required: true },
+          at: { type: Date, required: true },
+          daysSinceFirst: { type: Number, required: true, default: 0 },
+        },
+      ],
+      default: [],
+    },
     classificationPaths: { type: [[String]], default: undefined },
   },
   {
@@ -530,39 +547,49 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     return this.dictionaryModel.findOne({ word });
   }
 
+  private normalizeReviewLogs(
+    logs?: DictionaryDocument['reviewLogs'],
+  ): Array<{ action: DictionaryReviewAction; at: string; daysSinceFirst: number }> {
+    if (!Array.isArray(logs)) return [];
+    return logs
+      .filter(
+        (item) =>
+          item &&
+          (item.action === 'remember' || item.action === 'vague' || item.action === 'forgot') &&
+          item.at,
+      )
+      .map((item) => ({
+        action: item.action,
+        at: new Date(item.at).toISOString(),
+        daysSinceFirst: Math.max(0, Number(item.daysSinceFirst) || 0),
+      }));
+  }
+
   private formatWordStats(
     normalized: string,
     doc?: Pick<
       DictionaryDocument,
-      'rememberCount' | 'forgetCount' | 'lastAction' | 'lastReviewedAt' | 'firstCompletedAt' | 'createdAt'
+      'reviewLogs' | 'lastAction' | 'lastReviewedAt' | 'firstCompletedAt' | 'createdAt'
     > | null,
   ) {
-    const rememberCount = Math.max(0, Number(doc?.rememberCount) || 0);
-    const forgetCount = Math.max(0, Number(doc?.forgetCount) || 0);
-    const lastAction =
-      doc?.lastAction === 'remember' || doc?.lastAction === 'forget'
-        ? doc.lastAction
-        : null;
-    const lastReviewedAt = doc?.lastReviewedAt
-      ? new Date(doc.lastReviewedAt).toISOString()
-      : null;
-    const createdAt = doc?.firstCompletedAt
+    const reviewLogs = this.normalizeReviewLogs(doc?.reviewLogs);
+    const lastLog = reviewLogs.length ? reviewLogs[reviewLogs.length - 1] : null;
+    const lastReviewedAt = lastLog?.at || (doc?.lastReviewedAt ? new Date(doc.lastReviewedAt).toISOString() : null);
+    const firstCompletedAt = doc?.firstCompletedAt
       ? new Date(doc.firstCompletedAt).toISOString()
-      : doc?.createdAt
-        ? new Date(doc.createdAt).toISOString()
-        : null;
+      : null;
+    const createdAt = firstCompletedAt || (doc?.createdAt ? new Date(doc.createdAt).toISOString() : null);
     return {
       word: normalized,
-      rememberCount,
-      forgetCount,
-      lastAction,
+      reviewLogs,
+      reviewCount: reviewLogs.length,
+      lastAction: lastLog?.action || null,
       lastReviewedAt,
+      firstCompletedAt,
       createdAt,
       proficiency: calculateWordProficiency({
-        rememberCount,
-        forgetCount,
-        lastAction,
-        lastReviewedAt,
+        reviewLogs,
+        firstCompletedAt,
         createdAt,
       }),
     };
@@ -574,69 +601,31 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     const doc = await this.dictionaryModel
       .findOne(
         { word: normalized },
-        { word: 1, rememberCount: 1, forgetCount: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
+        { word: 1, reviewLogs: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
       )
       .lean();
     return this.formatWordStats(normalized, doc);
   }
 
-  async reviewWord(
-    word: string,
-    options: {
-      rememberDelta?: number;
-      forgetDelta?: number;
-      restoreLastReviewedAt?: string | null;
-      restoreLastAction?: 'remember' | 'forget' | null;
-    },
+  private toLocalDateKey(date: Date | string) {
+    const d = new Date(date);
+    if (!Number.isFinite(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  private async persistReviewLogs(
+    normalized: string,
+    logs: NonNullable<DictionaryDocument['reviewLogs']>,
   ) {
-    const normalized = this.normalizeWord(word);
-    if (!normalized) {
-      throw new BadRequestException('word is required');
-    }
-    const existing = await this.dictionaryModel
-      .findOne(
-        { word: normalized },
-        { word: 1, rememberCount: 1, forgetCount: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
-      )
-      .lean();
-    if (!existing) {
-      throw new BadRequestException('word not found');
-    }
-
-    const rememberDelta = Number(options.rememberDelta) || 0;
-    const forgetDelta = Number(options.forgetDelta) || 0;
-    const nextRemember = Math.max(0, (Number(existing.rememberCount) || 0) + rememberDelta);
-    const nextForget = Math.max(0, (Number(existing.forgetCount) || 0) + forgetDelta);
-
-    const setPayload: Record<string, any> = {
-      rememberCount: nextRemember,
-      forgetCount: nextForget,
-    };
+    const lastLog = logs.length ? logs[logs.length - 1] : null;
+    const setPayload: Record<string, any> = { reviewLogs: logs };
     const unsetPayload: Record<string, any> = {};
-
-    if (options.restoreLastReviewedAt !== undefined) {
-      if (options.restoreLastReviewedAt === null || options.restoreLastReviewedAt === '') {
-        unsetPayload.lastReviewedAt = '';
-      } else {
-        const restored = new Date(options.restoreLastReviewedAt);
-        if (Number.isFinite(restored.getTime())) {
-          setPayload.lastReviewedAt = restored;
-        }
-      }
-    } else if (rememberDelta > 0 || forgetDelta > 0) {
-      setPayload.lastReviewedAt = new Date();
-    }
-
-    if (options.restoreLastAction !== undefined) {
-      if (options.restoreLastAction === 'remember' || options.restoreLastAction === 'forget') {
-        setPayload.lastAction = options.restoreLastAction;
-      } else {
-        unsetPayload.lastAction = '';
-      }
-    } else if (forgetDelta > 0) {
-      setPayload.lastAction = 'forget';
-    } else if (rememberDelta > 0) {
-      setPayload.lastAction = 'remember';
+    if (lastLog) {
+      setPayload.lastAction = lastLog.action;
+      setPayload.lastReviewedAt = lastLog.at;
+    } else {
+      unsetPayload.lastAction = '';
+      unsetPayload.lastReviewedAt = '';
     }
 
     const update: Record<string, any> = { $set: setPayload };
@@ -650,8 +639,75 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     return this.formatWordStats(normalized, doc);
   }
 
+  async reviewWord(
+    word: string,
+    options: {
+      action: DictionaryReviewAction | null;
+    },
+  ) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized) {
+      throw new BadRequestException('word is required');
+    }
+    if (!options.action) {
+      throw new BadRequestException('action is required');
+    }
+    const existing = await this.dictionaryModel
+      .findOne(
+        { word: normalized },
+        { word: 1, reviewLogs: 1, firstCompletedAt: 1, createdAt: 1 },
+      )
+      .lean();
+    if (!existing) {
+      throw new BadRequestException('word not found');
+    }
+
+    const logs = Array.isArray(existing.reviewLogs) ? [...existing.reviewLogs] : [];
+    const now = new Date();
+    const firstTs = existing.firstCompletedAt
+      ? new Date(existing.firstCompletedAt).getTime()
+      : existing.createdAt
+        ? new Date(existing.createdAt).getTime()
+        : now.getTime();
+    const daysSinceFirst = Math.max(0, Math.floor((now.getTime() - firstTs) / 86400000));
+    const entry = {
+      action: options.action,
+      at: now,
+      daysSinceFirst,
+    };
+
+    const todayKey = this.toLocalDateKey(now);
+    const sameDayIndex = logs.findIndex((item) => this.toLocalDateKey(item.at) === todayKey);
+    if (sameDayIndex >= 0) {
+      logs[sameDayIndex] = entry;
+    } else {
+      logs.push(entry);
+    }
+
+    return this.persistReviewLogs(normalized, logs);
+  }
+
+  async deleteReviewLog(word: string, at: string) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized || !at) {
+      throw new BadRequestException('word and at are required');
+    }
+    const existing = await this.dictionaryModel
+      .findOne({ word: normalized }, { word: 1, reviewLogs: 1 })
+      .lean();
+    if (!existing) {
+      throw new BadRequestException('word not found');
+    }
+
+    const targetIso = new Date(at).toISOString();
+    const logs = (Array.isArray(existing.reviewLogs) ? existing.reviewLogs : []).filter(
+      (item) => new Date(item.at).toISOString() !== targetIso,
+    );
+    return this.persistReviewLogs(normalized, logs);
+  }
+
   async incrementForgetCount(word: string) {
-    return this.reviewWord(word, { forgetDelta: 1 });
+    return this.reviewWord(word, { action: 'forgot' });
   }
 
   async upsertAiLink(
@@ -893,8 +949,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           aiRecordId: 1,
           updatedAt: 1,
           createdAt: 1,
-          rememberCount: 1,
-          forgetCount: 1,
+          reviewLogs: 1,
           lastAction: 1,
           lastReviewedAt: 1,
           firstCompletedAt: 1,
@@ -926,10 +981,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       word: string;
       createdAt?: string;
       updatedAt?: string;
-      lastAction?: 'remember' | 'forget';
-      lastReviewedAt?: string;
-      rememberCount: number;
-      forgetCount: number;
+      reviewCount: number;
       proficiency: number;
     }
     const toIso = (value?: Date) => {
@@ -939,29 +991,18 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     };
     const now = Date.now();
     const entryFor = (row: (typeof rows)[number]): WordEntry => {
-      const rememberCount = Math.max(0, Number(row.rememberCount) || 0);
-      const forgetCount = Math.max(0, Number(row.forgetCount) || 0);
-      const lastAction =
-        row.lastAction === 'remember' || row.lastAction === 'forget'
-          ? row.lastAction
-          : undefined;
+      const reviewLogs = this.normalizeReviewLogs(row.reviewLogs);
       const createdAt = toIso(row.createdAt || row.updatedAt);
       const firstCompletedAt = toIso(row.firstCompletedAt) || createdAt;
-      const lastReviewedAt = toIso(row.lastReviewedAt);
       return {
         word: row.word,
         createdAt,
         updatedAt: toIso(row.updatedAt || row.createdAt),
-        lastAction,
-        lastReviewedAt,
-        rememberCount,
-        forgetCount,
+        reviewCount: reviewLogs.length,
         proficiency: calculateWordProficiency({
-          rememberCount,
-          forgetCount,
-          lastAction,
-          lastReviewedAt,
-          createdAt: firstCompletedAt,
+          reviewLogs,
+          firstCompletedAt,
+          createdAt,
           now,
         }),
       };
@@ -1031,9 +1072,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
             wordLower,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
-            lastReviewedAt: entry.lastReviewedAt,
-            rememberCount: entry.rememberCount,
-            forgetCount: entry.forgetCount,
+            reviewCount: entry.reviewCount,
             proficiency: entry.proficiency,
           })),
         children,
@@ -1057,9 +1096,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
             wordLower,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
-            lastReviewedAt: entry.lastReviewedAt,
-            rememberCount: entry.rememberCount,
-            forgetCount: entry.forgetCount,
+            reviewCount: entry.reviewCount,
             proficiency: entry.proficiency,
           }))
           .sort((a, b) => a.word.localeCompare(b.word, 'en')),
@@ -1191,18 +1228,20 @@ class DictionaryController {
     @Body()
     dto: {
       word?: string;
-      rememberDelta?: number;
-      forgetDelta?: number;
-      restoreLastReviewedAt?: string | null;
-      restoreLastAction?: 'remember' | 'forget' | null;
+      action?: DictionaryReviewAction | null;
     },
   ) {
-    return this.dictionaryService.reviewWord(dto?.word || '', {
-      rememberDelta: dto?.rememberDelta,
-      forgetDelta: dto?.forgetDelta,
-      restoreLastReviewedAt: dto?.restoreLastReviewedAt,
-      restoreLastAction: dto?.restoreLastAction,
-    });
+    const action =
+      dto?.action === 'remember' || dto?.action === 'vague' || dto?.action === 'forgot'
+        ? dto.action
+        : null;
+    return this.dictionaryService.reviewWord(dto?.word || '', { action });
+  }
+
+  @Public()
+  @Post('review/delete')
+  async deleteReview(@Body() dto: { word?: string; at?: string }) {
+    return this.dictionaryService.deleteReviewLog(dto?.word || '', dto?.at || '');
   }
 
   @Public()
