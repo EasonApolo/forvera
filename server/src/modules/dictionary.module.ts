@@ -742,9 +742,15 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     return this.normalizeWord(raw);
   }
 
-  async adoptAnalysis(queriedWord: string, content: string, aiRecordId: string) {
+  async adoptAnalysis(
+    queriedWord: string,
+    content: string,
+    aiRecordId: string,
+    options?: { markFirstCompleted?: boolean },
+  ) {
     const source = this.normalizeWord(queriedWord);
     if (!source || !aiRecordId) return { relinked: false, target: source };
+    const shouldMarkFirstCompleted = options?.markFirstCompleted !== false;
 
     let analysis: DictionaryWordAnalysis | null = null;
     try {
@@ -755,6 +761,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     const paths = this.getClassificationPaths(content);
     const target = this.resolveStoredWord(analysis);
     const ensureFirstCompletedAt = async (wordToMark: string) => {
+      if (!shouldMarkFirstCompleted) return;
       if (typeof this.dictionaryModel.updateOne !== 'function') return;
       await this.dictionaryModel.updateOne(
         {
@@ -1166,14 +1173,17 @@ class DictionaryController {
     const existingRecord = saved?.aiRecordId
       ? await this.aiService.getRecord(saved.aiRecordId)
       : null;
-    // 已完成的旧记录如果本身是错拼/变形，打开时直接改挂到目标词，不再生成
+    const wasAlreadyDone = existingRecord?.status === 'done';
+    // 已完成的旧记录如果本身是错拼/变形，打开时直接改挂到目标词，不再生成；不覆写历史词的 firstCompletedAt
     if (
       !data.isRegenerate &&
-      existingRecord?.status === 'done' &&
+      wasAlreadyDone &&
       existingRecord.content &&
       saved?.aiRecordId
     ) {
-      await this.dictionaryService.adoptAnalysis(word, existingRecord.content, saved.aiRecordId);
+      await this.dictionaryService.adoptAnalysis(word, existingRecord.content, saved.aiRecordId, {
+        markFirstCompleted: false,
+      });
     }
     const knownCategoryPaths = await this.dictionaryService.getKnownCategoryPaths(30, word);
     await this.aiService.stream({
@@ -1189,7 +1199,9 @@ class DictionaryController {
         await this.dictionaryService.upsertAiLink(word, aiRecordId);
       },
       onDone: async (aiRecordId: string, content: string) => {
-        await this.dictionaryService.adoptAnalysis(word, content, aiRecordId);
+        await this.dictionaryService.adoptAnalysis(word, content, aiRecordId, {
+          markFirstCompleted: !wasAlreadyDone,
+        });
         await this.dictionaryService.syncErrorRetryTimer();
       },
       onError: () => {

@@ -134,8 +134,10 @@ export interface WordProficiencyTimelineResult {
  *   - 最近 1 次为「真记住了！」：decaySpeed = 1/3（慢速衰减）
  *   - 其他情况（新词 / 好像记得 / 完全忘了）：decaySpeed = 1（正常衰减）
  * - 真记住了！(remember)：大幅拉升 P = P + (100 - P) * 0.89（如 10 -> 90），间隔越久稳定性增益越大
- * - 好像记得 (vague)：低熟练度(<65)拉升至 ~70（如 10 -> 70），高熟练度(>=65)则惩罚下降至 *0.625（如 80 -> 50）
- * - 完全忘了 (forgot)：大幅惩罚 P = max(1, min(15, P * 0.11))（如 90 -> 10），稳定性大幅缩减
+ * - 好像记得 (vague)：平滑反向映射 P = clamp(73 - 0.29 * P, 40, 72)
+ *   （低熟练度正向提升：10 -> 70, 40 -> 61；高熟练度反向惩罚：80 -> 50, 90 -> 47）
+ * - 完全忘了 (forgot)：平滑反向映射 P = clamp(45 - 0.4 * P, 5, 45)
+ *   （极低熟练度因重新查词复习反而提升至中低区：10 -> 41, 20 -> 37；高熟练度重罚：60 -> 21, 90 -> 9）
  */
 export function calculateWordProficiencyTimeline(
   input: WordProficiencyInput,
@@ -182,19 +184,24 @@ export function calculateWordProficiencyTimeline(
       }
     } else if (log.action === 'vague') {
       consecutiveRemember = 0
-      if (proficiency < 65) {
-        proficiency = Math.min(72, proficiency + (77 - proficiency) * 0.89)
+      const prevP = proficiency
+      proficiency = Math.max(40, Math.min(72, 73 - 0.29 * prevP))
+      if (prevP < 57) {
         if (elapsedDays >= 1) {
-          stability = Math.min(3650, stability * 1.2)
+          stability = Math.min(3650, stability * 1.15)
         }
       } else {
-        proficiency = Math.max(45, proficiency * 0.625)
-        stability = Math.max(2, stability * 0.75)
+        stability = Math.max(3, stability * 0.8)
       }
     } else if (log.action === 'forgot') {
       consecutiveRemember = 0
-      proficiency = Math.max(1, Math.min(15, proficiency * 0.11))
-      stability = Math.max(2, stability * 0.35)
+      const prevP = proficiency
+      proficiency = Math.max(5, Math.min(45, 45 - 0.4 * prevP))
+      if (prevP < 32) {
+        stability = Math.max(5, stability * 0.7)
+      } else {
+        stability = Math.max(3, stability * 0.35)
+      }
     }
 
     const proficiencyAfter = Math.max(0, Math.min(100, Math.round(proficiency)))

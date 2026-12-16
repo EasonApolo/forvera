@@ -344,7 +344,26 @@ describe('calculateWordProficiency', () => {
       }),
     ).toBeGreaterThanOrEqual(90);
 
-    // 从 ~90 触发完全忘了 -> ~10
+    // 从 ~10 触发完全忘了 -> 提升到 ~41（低熟练度重学有正面加成）
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [{ action: 'forgot', at: t18 }],
+        now: t18,
+      }),
+    ).toBe(41);
+
+    // 从 ~40 触发好像记得 -> 提升到 ~61（4 天后 60*exp(-4/10) ≈ 40）
+    const t4 = t0 + DAY * 4;
+    expect(
+      calculateWordProficiency({
+        firstCompletedAt: t0,
+        reviewLogs: [{ action: 'vague', at: t4 }],
+        now: t4,
+      }),
+    ).toBe(61);
+
+    // 从 ~90 触发完全忘了 -> 掉到 ~9
     expect(
       calculateWordProficiency({
         firstCompletedAt: t0,
@@ -354,7 +373,7 @@ describe('calculateWordProficiency', () => {
         ],
         now: t18,
       }),
-    ).toBe(10);
+    ).toBe(9);
   });
 });
 
