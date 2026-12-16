@@ -12,8 +12,6 @@ const defaultCardOrder = [
   'taxonomy',
   'daily',
   'game',
-  'village',
-  'pet',
   'rating',
   'mihoyo',
 ]
@@ -42,15 +40,6 @@ const cardMap: PlaygroundCard[] = [
       { key: 'diet', type: 'route', title: '🍽Diet', content: 'diet' },
       { key: 'stock', type: 'route', title: '📈我来画K线', content: 'stock' },
       { key: 'requirements', type: 'route', title: '🧩需求拆解', content: 'requirements' },
-    ],
-  },
-  {
-    key: 'underConstruction',
-    type: 'group',
-    title: '🚧施工中',
-    content: [
-      { key: 'village', type: 'route', title: '🏘Village', content: 'village' },
-      { key: 'pet', type: 'route', title: 'AGENT', content: 'pet' },
     ],
   },
   { key: 'game', type: 'route', title: '🎮Games', content: 'game' },

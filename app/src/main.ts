@@ -25,8 +25,6 @@ import GameAdminVue from './views/Playground/GameAdmin.vue'
 import LoginVue from './views/Login.vue'
 import DietVue from './views/Playground/Diet.vue'
 import StockVue from './views/Playground/Stock.vue'
-import PetVue from './views/Pet.vue'
-import VillageVue from './views/Village.vue'
 import UserManageVue from './views/UserManage.vue'
 import BackupManageVue from './views/BackupManage.vue'
 import DictionaryVue from './views/Playground/Dictionary.vue'
@@ -101,8 +99,6 @@ const routerOptions = {
     { path: '/gomoku/:id/:userId', component: GomokuRoomVue, name: 'gomokuRoomWithUser' },
     { path: '/game', component: GameAdminVue, name: 'game' },
     { path: '/game/:id/:userId', component: GameVue, name: 'gameRoomWithUser' },
-    { path: '/pet', component: PetVue, name: 'pet' },
-    { path: '/village', component: VillageVue, name: 'village' },
     { path: '/dictionary', component: DictionaryVue, name: 'dictionary' },
     { path: '/dictionary/:word', component: DictionaryVue, name: 'dictionaryWord' },
   ],

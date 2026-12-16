@@ -131,7 +131,6 @@ const isAdmin = computed(() => Number(userInfo.value?.role) === 3)
 
 const navItems = computed(() => {
   const items: Array<{ key: string; label: string; active?: boolean }> = [{ key: 'back', label: '‹ 返回' }]
-  items.push({ key: 'list', label: '词库', active: pageMode.value === 'home' })
   if (isAdmin.value) {
     items.push({ key: 'action', label: '查询', active: currentTab.value === 'action' })
   }
@@ -769,19 +768,19 @@ const closeSearchPanel = () => {
 
 const handleSelectNav = (key: string) => {
   if (key === 'back') {
+    if (pageMode.value === 'word') {
+      currentTab.value = 'list'
+      showSearchPanel.value = false
+      showProficiencyModal.value = false
+      void router.push({ name: 'dictionary' })
+      return
+    }
     router.push({ name: 'playground' })
     return
   }
   if (key === 'action') {
     currentTab.value = 'action'
     showSearchPanel.value = true
-    return
-  }
-  if (key === 'list') {
-    currentTab.value = 'list'
-    showSearchPanel.value = false
-    showProficiencyModal.value = false
-    void router.push({ name: 'dictionary' })
     return
   }
   if (key === 'proficiency') {
