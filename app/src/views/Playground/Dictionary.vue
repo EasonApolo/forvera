@@ -19,6 +19,7 @@ import PageHeader from '@/components/layout/PageHeader.vue'
 import RollingNumber from '@/components/RollingNumber.vue'
 import CircleBtn from '@/components/CircleBtn.vue'
 import ExpandableChipList from '@/components/ExpandableChipList.vue'
+import ProficiencyHistogram from '@/components/ProficiencyHistogram.vue'
 import { useToastStore } from '@/store/toast'
 import { useUserStore } from '@/store/user'
 import { storeToRefs } from 'pinia'
@@ -230,6 +231,7 @@ const allWords = computed(() => {
 const autoRetriedWordSet = computed(
   () => new Set(allWords.value.filter((item) => item.autoRetried).map((item) => item.word)),
 )
+const allProficiencies = computed(() => allWords.value.map((item) => item.proficiency))
 
 const allWordMode = ref<'recent' | 'memory' | 'all'>('recent')
 
@@ -239,7 +241,12 @@ watch(allWordMode, () => {
 
 const recentWords = computed(() =>
   [...allWords.value]
-    .sort((a, b) => b.createdAt - a.createdAt || a.word.localeCompare(b.word, 'en'))
+    .sort(
+      (a, b) =>
+        Number(b.autoRetried) - Number(a.autoRetried) ||
+        b.createdAt - a.createdAt ||
+        a.word.localeCompare(b.word, 'en'),
+    )
     .map((item) => item.word),
 )
 
@@ -1043,6 +1050,7 @@ onUnmounted(() => {
             </span>
           </div>
         </template>
+        <ProficiencyHistogram v-if="allWordMode === 'memory' && allWordCount" :values="allProficiencies" />
         <div class="all-words-body" :class="{ 'with-index': allWordMode === 'all' && allWordCount }">
           <div ref="allWordsListRef" class="all-words-list">
             <div v-if="!allWordCount" class="category-empty">no result</div>

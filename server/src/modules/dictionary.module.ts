@@ -1245,7 +1245,7 @@ class DictionaryController {
       ? await this.aiService.getRecord(saved.aiRecordId)
       : null;
     const wasAlreadyDone = existingRecord?.status === 'done';
-    if (saved?.autoRetried) {
+    if (saved?.autoRetried && wasAlreadyDone && !data.isRegenerate) {
       await this.dictionaryService.setAutoRetried(word, false);
     }
     // 已完成的旧记录如果本身是错拼/变形，打开时直接改挂到目标词，不再生成；不覆写历史词的 firstCompletedAt
