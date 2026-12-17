@@ -414,9 +414,57 @@ describe('DictionaryService reviewWord & deleteReviewLog', () => {
     expect(res2.reviewCount).toBe(1);
     expect(res2.lastAction).toBe('remember');
 
+    // 给「真记住了！」保存备注，再清空备注
+    const withNote = await service.updateReviewNote('refute', res2.reviewLogs[0].at, '在新闻里见过');
+    expect(withNote.reviewLogs[0].note).toBe('在新闻里见过');
+
+    // 切换成其他状态时自动清空备注
+    const switched = await service.reviewWord('refute', { action: 'forgot' });
+    expect(switched.reviewCount).toBe(1);
+    expect(switched.lastAction).toBe('forgot');
+    expect(switched.reviewLogs[0].note).toBeUndefined();
+
+    // 切回真记住了！并验证置空清空备注
+    const backRemember = await service.reviewWord('refute', { action: 'remember' });
+    const addedNote = await service.updateReviewNote('refute', backRemember.reviewLogs[0].at, '例句记忆');
+    expect(addedNote.reviewLogs[0].note).toBe('例句记忆');
+    const clearedNote = await service.updateReviewNote('refute', backRemember.reviewLogs[0].at, '   ');
+    expect(clearedNote.reviewLogs[0].note).toBeUndefined();
+
     // 删除该条记录
-    const res3 = await service.deleteReviewLog('refute', res2.reviewLogs[0].at);
+    const res3 = await service.deleteReviewLog('refute', backRemember.reviewLogs[0].at);
     expect(res3.reviewCount).toBe(0);
     expect(res3.lastAction).toBeNull();
+  });
+});
+
+describe('DictionaryService searchWords', () => {
+  const Service = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, DictionaryModule)
+    .find((provider: any) => provider !== AiService);
+
+  it('matches words when IME inserts apostrophes or spaces', async () => {
+    const rows = [
+      { _id: '1', word: 'refute', updatedAt: new Date('2026-01-02T00:00:00Z') },
+      { _id: '2', word: 'apple', updatedAt: new Date('2026-01-01T00:00:00Z') },
+    ];
+    const dictionaryModel = {
+      find: jest.fn(() => ({
+        sort: () => ({
+          limit: () => ({
+            lean: async () => rows,
+          }),
+        }),
+      })),
+    };
+    const service = new Service(dictionaryModel, {} as any, {} as any);
+
+    const res1 = await service.searchWords("re'fu'te");
+    expect(res1.items.map((i: any) => i.word)).toEqual(['refute']);
+
+    const res2 = await service.searchWords('re fu');
+    expect(res2.items.map((i: any) => i.word)).toEqual(['refute']);
+
+    const res3 = await service.searchWords('ap’pl');
+    expect(res3.items.map((i: any) => i.word)).toEqual(['apple']);
   });
 });

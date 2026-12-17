@@ -69,6 +69,7 @@ type CategoryWord = {
   updatedAt?: string
   reviewCount?: number
   proficiency?: number
+  autoRetried?: boolean
 }
 type CategoryNode = {
   label: string
@@ -89,6 +90,7 @@ let reconnectTimer: number | null = null
 let pendingReconnectWord = ''
 let pendingReconnectEpoch = 0
 const searchLoading = ref(false)
+let searchEpoch = 0
 const currentTab = ref<'action' | 'list'>('list')
 const showSearchPanel = ref(false)
 const searchTimer = ref<number | null>(null)
@@ -141,6 +143,7 @@ const navItems = computed(() => {
 })
 
 const loadSearchPanel = async (keyword = '') => {
+  const epoch = ++searchEpoch
   searchLoading.value = true
   try {
     const res = await request(
@@ -149,9 +152,10 @@ const loadSearchPanel = async (keyword = '') => {
       { q: keyword, limit: keyword ? 20 : 5 },
       { withCredentials: false }
     )
+    if (epoch !== searchEpoch) return
     searchResults.value = Array.isArray(res?.items) ? res.items : []
   } finally {
-    searchLoading.value = false
+    if (epoch === searchEpoch) searchLoading.value = false
   }
 }
 
@@ -185,6 +189,7 @@ type AllWord = {
   updatedAt: number
   reviewCount: number
   proficiency: number
+  autoRetried: boolean
 }
 
 /** 分类树里包含所有已查过的词（含未分类组），摊平去重 */
@@ -197,6 +202,7 @@ const allWords = computed(() => {
       const createdAt = item.createdAt ? Date.parse(item.createdAt) : (item.updatedAt ? Date.parse(item.updatedAt) : 0)
       const updatedAt = item.updatedAt ? Date.parse(item.updatedAt) : 0
       const reviewCount = Number(item.reviewCount) || 0
+      const autoRetried = Boolean(item.autoRetried)
       const proficiency = typeof item.proficiency === 'number'
         ? item.proficiency
         : calculateWordProficiency({
@@ -210,13 +216,20 @@ const allWords = computed(() => {
           updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
           reviewCount: Math.max(prev?.reviewCount || 0, reviewCount),
           proficiency,
+          autoRetried: Boolean(prev?.autoRetried || autoRetried),
         })
+      } else if (autoRetried) {
+        prev.autoRetried = true
       }
     }
     stack.push(...node.children)
   }
   return Array.from(unique.values())
 })
+
+const autoRetriedWordSet = computed(
+  () => new Set(allWords.value.filter((item) => item.autoRetried).map((item) => item.word)),
+)
 
 const allWordMode = ref<'recent' | 'memory' | 'all'>('recent')
 
@@ -357,6 +370,7 @@ const scheduleSearch = (keyword: string) => {
     window.clearTimeout(searchTimer.value)
   }
   if (!keyword) {
+    searchEpoch += 1
     searchResults.value = []
     return
   }
@@ -469,6 +483,7 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
       wordCreatedAt.value = null
       showProficiencyModal.value = false
       expandedDateKeys.value = {}
+      noteDrafts.value = {}
     }
   }
 
@@ -608,7 +623,44 @@ const wordFirstCompletedAt = ref<string | null>(null)
 const wordCreatedAt = ref<string | null>(null)
 const showProficiencyModal = ref(false)
 const expandedDateKeys = ref<Record<string, boolean>>({})
+const noteDrafts = ref<Record<string, string>>({})
 const reviewing = ref(false)
+
+const onNoteInput = (at: string, value: string) => {
+  noteDrafts.value = {
+    ...noteDrafts.value,
+    [at]: value,
+  }
+}
+
+const saveReviewNote = async (step: DictionaryProficiencyStep) => {
+  const target = (result.value?.word || word.value || '').trim()
+  if (!target || step.action !== 'remember') return
+  if (!(step.at in noteDrafts.value)) return
+  const nextNote = noteDrafts.value[step.at].trim()
+  const prevNote = (step.note || '').trim()
+  const rest = { ...noteDrafts.value }
+  delete rest[step.at]
+  noteDrafts.value = rest
+  if (nextNote === prevNote) return
+
+  try {
+    const res = await request(
+      'dictionary/review/note',
+      'post',
+      {
+        word: target,
+        at: step.at,
+        note: nextNote,
+      },
+      { withCredentials: false },
+    )
+    reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : reviewLogs.value
+    toastStore.showToast({ content: nextNote ? '已保存印象' : '已清空印象', type: 'OK' })
+  } catch {
+    toastStore.showToast({ content: '保存印象失败', type: 'ERR' })
+  }
+}
 
 const toggleStepDate = (at: string) => {
   expandedDateKeys.value = {
@@ -627,6 +679,12 @@ const proficiencyTimeline = computed(() =>
 
 const currentProficiency = computed(() => proficiencyTimeline.value.proficiency)
 const reviewHistorySteps = computed(() => proficiencyTimeline.value.steps)
+const latestReviewNote = computed(() => {
+  const steps = reviewHistorySteps.value
+  if (!steps.length) return ''
+  const latest = steps[steps.length - 1]
+  return latest.action === 'remember' && latest.note ? latest.note : ''
+})
 const wordBaseDate = computed(() => wordFirstCompletedAt.value || wordCreatedAt.value || '')
 
 const REVIEW_ACTION_LABELS: Record<DictionaryReviewAction, string> = {
@@ -989,7 +1047,12 @@ onUnmounted(() => {
           <div ref="allWordsListRef" class="all-words-list">
             <div v-if="!allWordCount" class="category-empty">no result</div>
             <template v-else-if="allWordMode === 'recent'">
-              <ExpandableChipList :items="recentWords" :max-rows="5" @select="goWord" />
+              <ExpandableChipList
+                :items="recentWords"
+                :max-rows="5"
+                :badge-set="autoRetriedWordSet"
+                @select="goWord"
+              />
             </template>
             <template v-else-if="allWordMode === 'memory'">
               <div class="word-group" v-for="group in memoryWordGroups" :key="group.label">
@@ -1059,6 +1122,12 @@ onUnmounted(() => {
         <div class="word">{{ result.word }}</div>
         <div v-if="pronunciationLine" class="word-phonetic">{{ pronunciationLine }}</div>
         <div v-if="result.briefMeanings" class="word-brief">{{ result.briefMeanings }}</div>
+        <template v-if="latestReviewNote">
+          <GreyText>印象</GreyText>
+          <Card>
+            <div class="text review-note-text">{{ latestReviewNote }}</div>
+          </Card>
+        </template>
         <GreyText>词根</GreyText>
         <Card>
           <div class="text">{{ displayRoot }}</div>
@@ -1172,12 +1241,23 @@ onUnmounted(() => {
               {{ expandedDateKeys[step.at] ? formatReviewDate(step.at) : `第 ${step.daysSinceFirst} 天` }}
             </span>
             <span class="history-action">{{ REVIEW_ACTION_LABELS[step.action] }}</span>
+            <input
+              v-if="step.action === 'remember'"
+              class="history-note-input"
+              :value="noteDrafts[step.at] ?? step.note ?? ''"
+              placeholder="记录印象"
+              @input="onNoteInput(step.at, ($event.target as HTMLInputElement).value)"
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
+              @blur="saveReviewNote(step)"
+            />
           </span>
           <span class="history-right">
             <span class="history-proficiency">
-              {{ step.proficiencyAfter }}%
-              <span v-if="step.delta > 0" class="arrow up">↑</span>
-              <span v-else-if="step.delta < 0" class="arrow down">↓</span>
+              <span class="proficiency-before">{{ step.proficiencyBefore }}%</span>
+              <span v-if="step.delta > 0" class="arrow up">↗</span>
+              <span v-else-if="step.delta < 0" class="arrow down">↘</span>
+              <span v-else class="arrow flat">→</span>
+              <span class="proficiency-after">{{ step.proficiencyAfter }}%</span>
             </span>
             <CircleBtn
               class="history-delete-btn"
@@ -1478,8 +1558,39 @@ onUnmounted(() => {
     font-weight: normal;
     color: var(--text);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 0 auto;
+  }
+
+  .history-note-input {
+    flex: 1 1 3.5rem;
+    min-width: 2.5rem;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.1rem 0.3rem;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 16px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+
+    &::placeholder {
+      color: var(--text-muted);
+      opacity: 0.75;
+    }
+
+    &:hover {
+      border-color: var(--border-light);
+      background: var(--card-bg);
+    }
+
+    &:focus {
+      outline: none;
+      border-color: var(--primary-color);
+      background: var(--card-bg);
+      color: var(--text);
+    }
   }
 
   .history-delete-btn {
@@ -1487,14 +1598,26 @@ onUnmounted(() => {
   }
 
   .history-proficiency {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: baseline;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 
+    .proficiency-before {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--text-muted);
+    }
+
+    .proficiency-after {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
     .arrow {
-      margin-left: 2px;
+      font-size: 11px;
+      margin: 0 3px;
 
       &.up {
         color: var(--primary-color);
@@ -1502,6 +1625,10 @@ onUnmounted(() => {
 
       &.down {
         color: #d64f4f;
+      }
+
+      &.flat {
+        color: var(--text-muted);
       }
     }
   }
@@ -1716,6 +1843,10 @@ onUnmounted(() => {
     &:last-child {
       margin-bottom: 0;
     }
+  }
+  .review-note-text {
+    white-space: pre-wrap;
+    word-break: break-word;
   }
   .sub-title {
     font-weight: bold;

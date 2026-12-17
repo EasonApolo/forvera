@@ -39,10 +39,12 @@ interface DictionaryDocument extends Document {
   lastAction?: DictionaryReviewAction;
   lastReviewedAt?: Date;
   firstCompletedAt?: Date;
+  autoRetried?: boolean;
   reviewLogs?: Array<{
     action: DictionaryReviewAction;
     at: Date;
     daysSinceFirst: number;
+    note?: string;
   }>;
   classificationPaths?: string[][];
   createdAt?: Date;
@@ -58,6 +60,7 @@ const DictionarySchema = new Schema<DictionaryDocument>(
     lastAction: { type: String, enum: ['remember', 'vague', 'forgot', 'forget'] },
     lastReviewedAt: { type: Date },
     firstCompletedAt: { type: Date },
+    autoRetried: { type: Boolean, default: false },
     reviewLogs: {
       type: [
         {
@@ -65,6 +68,7 @@ const DictionarySchema = new Schema<DictionaryDocument>(
           action: { type: String, enum: ['remember', 'vague', 'forgot'], required: true },
           at: { type: Date, required: true },
           daysSinceFirst: { type: Number, required: true, default: 0 },
+          note: { type: String },
         },
       ],
       default: [],
@@ -392,7 +396,8 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           await this.upsertAiLink(targetWord, aiRecordId);
         },
         onDone: async (aiRecordId: string, content: string) => {
-          await this.adoptAnalysis(targetWord, content, aiRecordId);
+          const adopted = await this.adoptAnalysis(targetWord, content, aiRecordId);
+          await this.setAutoRetried(adopted.target || targetWord, true);
         },
       });
     } catch (err) {
@@ -543,13 +548,22 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     return prompt;
   }
 
+  async setAutoRetried(word: string, value: boolean) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized || typeof this.dictionaryModel.updateOne !== 'function') return;
+    await this.dictionaryModel.updateOne(
+      { word: normalized },
+      { $set: { autoRetried: value } },
+    );
+  }
+
   async findByWord({ word }: { word: string }) {
     return this.dictionaryModel.findOne({ word });
   }
 
   private normalizeReviewLogs(
     logs?: DictionaryDocument['reviewLogs'],
-  ): Array<{ action: DictionaryReviewAction; at: string; daysSinceFirst: number }> {
+  ): Array<{ action: DictionaryReviewAction; at: string; daysSinceFirst: number; note?: string }> {
     if (!Array.isArray(logs)) return [];
     return logs
       .filter(
@@ -558,11 +572,18 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           (item.action === 'remember' || item.action === 'vague' || item.action === 'forgot') &&
           item.at,
       )
-      .map((item) => ({
-        action: item.action,
-        at: new Date(item.at).toISOString(),
-        daysSinceFirst: Math.max(0, Number(item.daysSinceFirst) || 0),
-      }));
+      .map((item) => {
+        const note =
+          item.action === 'remember' && typeof item.note === 'string' && item.note.trim()
+            ? item.note.trim()
+            : undefined;
+        return {
+          action: item.action,
+          at: new Date(item.at).toISOString(),
+          daysSinceFirst: Math.max(0, Number(item.daysSinceFirst) || 0),
+          ...(note ? { note } : {}),
+        };
+      });
   }
 
   private formatWordStats(
@@ -670,20 +691,57 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
         ? new Date(existing.createdAt).getTime()
         : now.getTime();
     const daysSinceFirst = Math.max(0, Math.floor((now.getTime() - firstTs) / 86400000));
+    const todayKey = this.toLocalDateKey(now);
+    const sameDayIndex = logs.findIndex((item) => this.toLocalDateKey(item.at) === todayKey);
+    const prevSameDay = sameDayIndex >= 0 ? logs[sameDayIndex] : null;
+    const preservedNote =
+      options.action === 'remember' &&
+      prevSameDay?.action === 'remember' &&
+      typeof prevSameDay.note === 'string' &&
+      prevSameDay.note.trim()
+        ? prevSameDay.note.trim()
+        : undefined;
     const entry = {
       action: options.action,
       at: now,
       daysSinceFirst,
+      ...(preservedNote ? { note: preservedNote } : {}),
     };
 
-    const todayKey = this.toLocalDateKey(now);
-    const sameDayIndex = logs.findIndex((item) => this.toLocalDateKey(item.at) === todayKey);
     if (sameDayIndex >= 0) {
       logs[sameDayIndex] = entry;
     } else {
       logs.push(entry);
     }
 
+    return this.persistReviewLogs(normalized, logs);
+  }
+
+  async updateReviewNote(word: string, at: string, note?: string) {
+    const normalized = this.normalizeWord(word);
+    if (!normalized || !at) {
+      throw new BadRequestException('word and at are required');
+    }
+    const existing = await this.dictionaryModel
+      .findOne({ word: normalized }, { word: 1, reviewLogs: 1 })
+      .lean();
+    if (!existing) {
+      throw new BadRequestException('word not found');
+    }
+
+    const targetIso = new Date(at).toISOString();
+    const trimmed = typeof note === 'string' ? note.trim() : '';
+    const logs = (Array.isArray(existing.reviewLogs) ? existing.reviewLogs : []).map((item) => {
+      if (new Date(item.at).toISOString() !== targetIso) return item;
+      if (item.action !== 'remember') return item;
+      const next = {
+        action: item.action,
+        at: item.at,
+        daysSinceFirst: item.daysSinceFirst,
+      } as { action: DictionaryReviewAction; at: Date; daysSinceFirst: number; note?: string };
+      if (trimmed) next.note = trimmed;
+      return next;
+    });
     return this.persistReviewLogs(normalized, logs);
   }
 
@@ -851,6 +909,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
 
   async searchWords(keyword: string, limit = 20) {
     const normalized = `${keyword || ''}`.trim().toLowerCase();
+    const cleanNormalized = normalized.replace(/['’‘\s]+/g, '');
     const safeLimit = Math.min(Math.max(limit, 1), 50);
 
     const rows = await this.dictionaryModel
@@ -866,18 +925,25 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       dedup.set(wordLower, row);
     }
 
+    const hasQuery = Boolean(normalized || cleanNormalized);
     const ranked = Array.from(dedup.values())
       .map((row) => {
         const wordLower = row.word.toLowerCase();
-        const rank = this.getMatchRank(wordLower, normalized);
+        const rawRank = normalized ? this.getMatchRank(wordLower, normalized) : 3;
+        const cleanRank =
+          cleanNormalized && cleanNormalized !== normalized
+            ? this.getMatchRank(wordLower, cleanNormalized)
+            : 3;
+        const rank = hasQuery ? Math.min(rawRank, cleanRank) : 0;
+        const matchedQuery = cleanRank < rawRank ? cleanNormalized : normalized;
         return {
           row,
           rank,
-          index: normalized ? wordLower.indexOf(normalized) : 0,
+          index: matchedQuery ? wordLower.indexOf(matchedQuery) : 0,
           ts: row.updatedAt ? row.updatedAt.getTime() : 0,
         };
       })
-      .filter((item) => (normalized ? item.rank < 3 : true))
+      .filter((item) => (hasQuery ? item.rank < 3 : true))
       .sort((a, b) => {
         if (a.rank !== b.rank) return a.rank - b.rank;
         if (a.index !== b.index) return a.index - b.index;
@@ -960,6 +1026,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           lastAction: 1,
           lastReviewedAt: 1,
           firstCompletedAt: 1,
+          autoRetried: 1,
           classificationPaths: 1,
         },
       )
@@ -990,6 +1057,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       updatedAt?: string;
       reviewCount: number;
       proficiency: number;
+      autoRetried: boolean;
     }
     const toIso = (value?: Date) => {
       if (!value) return undefined;
@@ -1012,6 +1080,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           createdAt,
           now,
         }),
+        autoRetried: !!row.autoRetried,
       };
     };
 
@@ -1081,6 +1150,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
             updatedAt: entry.updatedAt,
             reviewCount: entry.reviewCount,
             proficiency: entry.proficiency,
+            autoRetried: entry.autoRetried,
           })),
         children,
       };
@@ -1105,6 +1175,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
             updatedAt: entry.updatedAt,
             reviewCount: entry.reviewCount,
             proficiency: entry.proficiency,
+            autoRetried: entry.autoRetried,
           }))
           .sort((a, b) => a.word.localeCompare(b.word, 'en')),
         children: [],
@@ -1174,6 +1245,9 @@ class DictionaryController {
       ? await this.aiService.getRecord(saved.aiRecordId)
       : null;
     const wasAlreadyDone = existingRecord?.status === 'done';
+    if (saved?.autoRetried) {
+      await this.dictionaryService.setAutoRetried(word, false);
+    }
     // 已完成的旧记录如果本身是错拼/变形，打开时直接改挂到目标词，不再生成；不覆写历史词的 firstCompletedAt
     if (
       !data.isRegenerate &&
@@ -1254,6 +1328,16 @@ class DictionaryController {
   @Post('review/delete')
   async deleteReview(@Body() dto: { word?: string; at?: string }) {
     return this.dictionaryService.deleteReviewLog(dto?.word || '', dto?.at || '');
+  }
+
+  @Public()
+  @Post('review/note')
+  async updateReviewNote(@Body() dto: { word?: string; at?: string; note?: string }) {
+    return this.dictionaryService.updateReviewNote(
+      dto?.word || '',
+      dto?.at || '',
+      dto?.note,
+    );
   }
 
   @Public()

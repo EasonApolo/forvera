@@ -7,6 +7,7 @@ const props = withDefaults(
     maxRows?: number
     expandText?: string
     collapseText?: string
+    badgeSet?: Set<string>
   }>(),
   {
     maxRows: 3,
@@ -161,6 +162,11 @@ onUnmounted(() => {
         @click="emit('select', item)"
       >
         {{ item }}
+        <span
+          v-if="badgeSet?.has(item)"
+          class="chip-badge"
+          title="后台定时任务自动查词完成"
+        ></span>
       </div>
     </div>
     <div v-if="hasOverflow" class="toggle-row">
@@ -182,9 +188,11 @@ onUnmounted(() => {
   flex-wrap: wrap;
   align-content: flex-start;
   gap: 0.35rem 0.45rem;
+  padding-top: 3px;
 }
 
 .word-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
@@ -199,6 +207,18 @@ onUnmounted(() => {
 
   &:hover {
     color: var(--primary-color);
+  }
+
+  .chip-badge {
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--primary-color);
+    box-shadow: 0 0 0 1.5px var(--card-bg);
+    pointer-events: none;
   }
 }
 

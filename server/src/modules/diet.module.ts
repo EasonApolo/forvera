@@ -317,7 +317,7 @@ export class DietService {
 
     const safeLimit = Math.min(30, Math.max(1, Number(limit) || 10));
     const qLower = q.toLowerCase();
-    const cleanQ = q.replace(/['\s]+/g, '');
+    const cleanQ = q.replace(/['’‘\s]+/g, '');
 
     const latestRecords = await this.recordModel.aggregate([
       { $match: {} },
