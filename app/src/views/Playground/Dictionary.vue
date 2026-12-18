@@ -137,7 +137,7 @@ const navItems = computed(() => {
   if (isAdmin.value) {
     items.push({ key: 'action', label: '查询', active: currentTab.value === 'action' })
   }
-  if (pageMode.value === 'word' && !loading.value && !analysisError.value && result.value) {
+  if (pageMode.value === 'word' && !loading.value && !analysisError.value && result.value && isAdmin.value) {
     items.push({ key: 'proficiency', label: '熟练度', active: showProficiencyModal.value })
   }
   return items
@@ -489,8 +489,9 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
       wordFirstCompletedAt.value = null
       wordCreatedAt.value = null
       showProficiencyModal.value = false
+      showImpressionModal.value = false
       expandedDateKeys.value = {}
-      noteDrafts.value = {}
+      wordImpression.value = ''
     }
   }
 
@@ -628,44 +629,41 @@ const analyze = async (targetWord?: string, isRegenerate = false, navigate = tru
 const reviewLogs = ref<DictionaryReviewLog[]>([])
 const wordFirstCompletedAt = ref<string | null>(null)
 const wordCreatedAt = ref<string | null>(null)
+const wordImpression = ref('')
 const showProficiencyModal = ref(false)
+const showImpressionModal = ref(false)
+const impressionDraft = ref('')
+const savingImpression = ref(false)
 const expandedDateKeys = ref<Record<string, boolean>>({})
-const noteDrafts = ref<Record<string, string>>({})
 const reviewing = ref(false)
 
-const onNoteInput = (at: string, value: string) => {
-  noteDrafts.value = {
-    ...noteDrafts.value,
-    [at]: value,
-  }
+const openImpressionModal = () => {
+  impressionDraft.value = wordImpression.value
+  showImpressionModal.value = true
 }
 
-const saveReviewNote = async (step: DictionaryProficiencyStep) => {
+const saveImpression = async () => {
   const target = (result.value?.word || word.value || '').trim()
-  if (!target || step.action !== 'remember') return
-  if (!(step.at in noteDrafts.value)) return
-  const nextNote = noteDrafts.value[step.at].trim()
-  const prevNote = (step.note || '').trim()
-  const rest = { ...noteDrafts.value }
-  delete rest[step.at]
-  noteDrafts.value = rest
-  if (nextNote === prevNote) return
-
+  if (!target || savingImpression.value) return
+  savingImpression.value = true
   try {
+    const nextImpression = impressionDraft.value.trim()
     const res = await request(
-      'dictionary/review/note',
+      'dictionary/impression',
       'post',
       {
         word: target,
-        at: step.at,
-        note: nextNote,
+        impression: nextImpression,
       },
       { withCredentials: false },
     )
-    reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : reviewLogs.value
-    toastStore.showToast({ content: nextNote ? '已保存印象' : '已清空印象', type: 'OK' })
+    wordImpression.value = typeof res?.impression === 'string' ? res.impression : nextImpression
+    showImpressionModal.value = false
+    toastStore.showToast({ content: wordImpression.value ? '已保存印象' : '已清空印象', type: 'OK' })
   } catch {
     toastStore.showToast({ content: '保存印象失败', type: 'ERR' })
+  } finally {
+    savingImpression.value = false
   }
 }
 
@@ -686,12 +684,6 @@ const proficiencyTimeline = computed(() =>
 
 const currentProficiency = computed(() => proficiencyTimeline.value.proficiency)
 const reviewHistorySteps = computed(() => proficiencyTimeline.value.steps)
-const latestReviewNote = computed(() => {
-  const steps = reviewHistorySteps.value
-  if (!steps.length) return ''
-  const latest = steps[steps.length - 1]
-  return latest.action === 'remember' && latest.note ? latest.note : ''
-})
 const wordBaseDate = computed(() => wordFirstCompletedAt.value || wordCreatedAt.value || '')
 
 const REVIEW_ACTION_LABELS: Record<DictionaryReviewAction, string> = {
@@ -715,6 +707,7 @@ const loadWordStats = async (targetWord: string) => {
       reviewLogs.value = Array.isArray(res?.reviewLogs) ? res.reviewLogs : []
       wordFirstCompletedAt.value = res?.firstCompletedAt || null
       wordCreatedAt.value = res?.createdAt || null
+      wordImpression.value = typeof res?.impression === 'string' ? res.impression : ''
     }
   } catch {
     // ignore stats fetch failure
@@ -983,6 +976,13 @@ onUnmounted(() => {
   <List>
     <template #content>
       <PageHeader>
+        <template #left>
+          <Btn
+            v-if="pageMode === 'word' && word && !loading && !analysisError && result && isAdmin"
+            small
+            @click="openImpressionModal"
+          >编辑印象</Btn>
+        </template>
         <template #right>
           <span
             v-if="pageMode === 'word' && word && !loading && !analysisError && result"
@@ -1130,10 +1130,10 @@ onUnmounted(() => {
         <div class="word">{{ result.word }}</div>
         <div v-if="pronunciationLine" class="word-phonetic">{{ pronunciationLine }}</div>
         <div v-if="result.briefMeanings" class="word-brief">{{ result.briefMeanings }}</div>
-        <template v-if="latestReviewNote">
+        <template v-if="wordImpression">
           <GreyText>印象</GreyText>
           <Card>
-            <div class="text review-note-text">{{ latestReviewNote }}</div>
+            <div class="text review-note-text">{{ wordImpression }}</div>
           </Card>
         </template>
         <GreyText>词根</GreyText>
@@ -1249,15 +1249,6 @@ onUnmounted(() => {
               {{ expandedDateKeys[step.at] ? formatReviewDate(step.at) : `第 ${step.daysSinceFirst} 天` }}
             </span>
             <span class="history-action">{{ REVIEW_ACTION_LABELS[step.action] }}</span>
-            <input
-              v-if="step.action === 'remember'"
-              class="history-note-input"
-              :value="noteDrafts[step.at] ?? step.note ?? ''"
-              placeholder="记录印象"
-              @input="onNoteInput(step.at, ($event.target as HTMLInputElement).value)"
-              @keydown.enter="($event.target as HTMLInputElement).blur()"
-              @blur="saveReviewNote(step)"
-            />
           </span>
           <span class="history-right">
             <span class="history-proficiency">
@@ -1283,6 +1274,26 @@ onUnmounted(() => {
         <Btn type="warning" :disabled="reviewing" @click="handleReviewAction('forgot')">完全忘了😭</Btn>
       </div>
     </div>
+  </Modal>
+  <Modal
+    :show="showImpressionModal"
+    @update:show="showImpressionModal = $event"
+    title="编辑印象"
+    confirm-text="保存"
+    cancel-text="取消"
+    :confirm-loading="savingImpression"
+    :close-on-mask="false"
+    :max-width="460"
+    @cancel="showImpressionModal = false"
+    @confirm="saveImpression"
+  >
+    <Textarea
+      v-model="impressionDraft"
+      small
+      :rows="4"
+      autofocus
+      placeholder="记录遇到这个词的场景（留空即清空）"
+    />
   </Modal>
   <BottomNavBar :items="navItems" @select="handleSelectNav" />
 </template>
@@ -1567,38 +1578,6 @@ onUnmounted(() => {
     color: var(--text);
     white-space: nowrap;
     flex: 0 0 auto;
-  }
-
-  .history-note-input {
-    flex: 1 1 3.5rem;
-    min-width: 2.5rem;
-    width: 100%;
-    box-sizing: border-box;
-    padding: 0.1rem 0.3rem;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    line-height: 16px;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
-
-    &::placeholder {
-      color: var(--text-muted);
-      opacity: 0.75;
-    }
-
-    &:hover {
-      border-color: var(--border-light);
-      background: var(--card-bg);
-    }
-
-    &:focus {
-      outline: none;
-      border-color: var(--primary-color);
-      background: var(--card-bg);
-      color: var(--text);
-    }
   }
 
   .history-delete-btn {

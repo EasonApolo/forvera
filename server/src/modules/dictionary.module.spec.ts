@@ -381,60 +381,65 @@ describe('DictionaryService reviewWord & deleteReviewLog', () => {
   const Service = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, DictionaryModule)
     .find((provider: any) => provider !== AiService);
 
-  it('overwrites same-day review logs and deletes a specific log entry', async () => {
+  it('overwrites same-day review logs and manages impression independently', async () => {
     let storedLogs: any[] = [];
+    let storedImpression: string | undefined;
     const dictionaryModel = {
       findOne: jest.fn(() => ({
         lean: async () => ({
           word: 'refute',
           firstCompletedAt: new Date(Date.now() - 86400000 * 2),
           reviewLogs: storedLogs,
+          impression: storedImpression,
         }),
       })),
       findOneAndUpdate: jest.fn((_filter: any, update: any) => ({
         lean: async () => {
-          storedLogs = update.$set.reviewLogs;
+          if (update.$set && 'reviewLogs' in update.$set) {
+            storedLogs = update.$set.reviewLogs;
+          }
+          if (update.$set && 'impression' in update.$set) {
+            storedImpression = update.$set.impression;
+          }
+          if (update.$unset && 'impression' in update.$unset) {
+            storedImpression = undefined;
+          }
           return {
             word: 'refute',
             firstCompletedAt: new Date(Date.now() - 86400000 * 2),
             reviewLogs: storedLogs,
+            impression: storedImpression,
           };
         },
       })),
     };
     const service = new Service(dictionaryModel, {} as any, {} as any);
 
+    // 独立设置印象
+    const withImpression = await service.updateImpression('refute', '在新闻里见过');
+    expect(withImpression.impression).toBe('在新闻里见过');
+
     // 当天第一次记录：好像记得
     const res1 = await service.reviewWord('refute', { action: 'vague' });
     expect(res1.reviewCount).toBe(1);
     expect(res1.lastAction).toBe('vague');
+    expect(res1.impression).toBe('在新闻里见过');
 
-    // 当天第二次记录：真记住了！（应覆盖当天第一条）
+    // 当天第二次记录：真记住了！（应覆盖当天第一条，且不影响印象）
     const res2 = await service.reviewWord('refute', { action: 'remember' });
     expect(res2.reviewCount).toBe(1);
     expect(res2.lastAction).toBe('remember');
+    expect(res2.impression).toBe('在新闻里见过');
 
-    // 给「真记住了！」保存备注，再清空备注
-    const withNote = await service.updateReviewNote('refute', res2.reviewLogs[0].at, '在新闻里见过');
-    expect(withNote.reviewLogs[0].note).toBe('在新闻里见过');
-
-    // 切换成其他状态时自动清空备注
-    const switched = await service.reviewWord('refute', { action: 'forgot' });
-    expect(switched.reviewCount).toBe(1);
-    expect(switched.lastAction).toBe('forgot');
-    expect(switched.reviewLogs[0].note).toBeUndefined();
-
-    // 切回真记住了！并验证置空清空备注
-    const backRemember = await service.reviewWord('refute', { action: 'remember' });
-    const addedNote = await service.updateReviewNote('refute', backRemember.reviewLogs[0].at, '例句记忆');
-    expect(addedNote.reviewLogs[0].note).toBe('例句记忆');
-    const clearedNote = await service.updateReviewNote('refute', backRemember.reviewLogs[0].at, '   ');
-    expect(clearedNote.reviewLogs[0].note).toBeUndefined();
-
-    // 删除该条记录
-    const res3 = await service.deleteReviewLog('refute', backRemember.reviewLogs[0].at);
+    // 删除该条熟练度记录，不影响印象
+    const res3 = await service.deleteReviewLog('refute', res2.reviewLogs[0].at);
     expect(res3.reviewCount).toBe(0);
     expect(res3.lastAction).toBeNull();
+    expect(res3.impression).toBe('在新闻里见过');
+
+    // 置空清空印象
+    const cleared = await service.updateImpression('refute', '   ');
+    expect(cleared.impression).toBe('');
   });
 });
 

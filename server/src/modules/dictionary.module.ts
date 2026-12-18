@@ -40,11 +40,11 @@ interface DictionaryDocument extends Document {
   lastReviewedAt?: Date;
   firstCompletedAt?: Date;
   autoRetried?: boolean;
+  impression?: string;
   reviewLogs?: Array<{
     action: DictionaryReviewAction;
     at: Date;
     daysSinceFirst: number;
-    note?: string;
   }>;
   classificationPaths?: string[][];
   createdAt?: Date;
@@ -61,6 +61,7 @@ const DictionarySchema = new Schema<DictionaryDocument>(
     lastReviewedAt: { type: Date },
     firstCompletedAt: { type: Date },
     autoRetried: { type: Boolean, default: false },
+    impression: { type: String },
     reviewLogs: {
       type: [
         {
@@ -68,7 +69,6 @@ const DictionarySchema = new Schema<DictionaryDocument>(
           action: { type: String, enum: ['remember', 'vague', 'forgot'], required: true },
           at: { type: Date, required: true },
           daysSinceFirst: { type: Number, required: true, default: 0 },
-          note: { type: String },
         },
       ],
       default: [],
@@ -563,7 +563,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
 
   private normalizeReviewLogs(
     logs?: DictionaryDocument['reviewLogs'],
-  ): Array<{ action: DictionaryReviewAction; at: string; daysSinceFirst: number; note?: string }> {
+  ): Array<{ action: DictionaryReviewAction; at: string; daysSinceFirst: number }> {
     if (!Array.isArray(logs)) return [];
     return logs
       .filter(
@@ -572,25 +572,18 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
           (item.action === 'remember' || item.action === 'vague' || item.action === 'forgot') &&
           item.at,
       )
-      .map((item) => {
-        const note =
-          item.action === 'remember' && typeof item.note === 'string' && item.note.trim()
-            ? item.note.trim()
-            : undefined;
-        return {
-          action: item.action,
-          at: new Date(item.at).toISOString(),
-          daysSinceFirst: Math.max(0, Number(item.daysSinceFirst) || 0),
-          ...(note ? { note } : {}),
-        };
-      });
+      .map((item) => ({
+        action: item.action,
+        at: new Date(item.at).toISOString(),
+        daysSinceFirst: Math.max(0, Number(item.daysSinceFirst) || 0),
+      }));
   }
 
   private formatWordStats(
     normalized: string,
     doc?: Pick<
       DictionaryDocument,
-      'reviewLogs' | 'lastAction' | 'lastReviewedAt' | 'firstCompletedAt' | 'createdAt'
+      'reviewLogs' | 'lastAction' | 'lastReviewedAt' | 'firstCompletedAt' | 'createdAt' | 'impression'
     > | null,
   ) {
     const reviewLogs = this.normalizeReviewLogs(doc?.reviewLogs);
@@ -600,6 +593,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       ? new Date(doc.firstCompletedAt).toISOString()
       : null;
     const createdAt = firstCompletedAt || (doc?.createdAt ? new Date(doc.createdAt).toISOString() : null);
+    const impression = typeof doc?.impression === 'string' ? doc.impression.trim() : '';
     return {
       word: normalized,
       reviewLogs,
@@ -608,6 +602,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       lastReviewedAt,
       firstCompletedAt,
       createdAt,
+      impression,
       proficiency: calculateWordProficiency({
         reviewLogs,
         firstCompletedAt,
@@ -622,7 +617,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     const doc = await this.dictionaryModel
       .findOne(
         { word: normalized },
-        { word: 1, reviewLogs: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1 },
+        { word: 1, reviewLogs: 1, lastAction: 1, lastReviewedAt: 1, firstCompletedAt: 1, createdAt: 1, impression: 1 },
       )
       .lean();
     return this.formatWordStats(normalized, doc);
@@ -693,19 +688,10 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     const daysSinceFirst = Math.max(0, Math.floor((now.getTime() - firstTs) / 86400000));
     const todayKey = this.toLocalDateKey(now);
     const sameDayIndex = logs.findIndex((item) => this.toLocalDateKey(item.at) === todayKey);
-    const prevSameDay = sameDayIndex >= 0 ? logs[sameDayIndex] : null;
-    const preservedNote =
-      options.action === 'remember' &&
-      prevSameDay?.action === 'remember' &&
-      typeof prevSameDay.note === 'string' &&
-      prevSameDay.note.trim()
-        ? prevSameDay.note.trim()
-        : undefined;
     const entry = {
       action: options.action,
       at: now,
       daysSinceFirst,
-      ...(preservedNote ? { note: preservedNote } : {}),
     };
 
     if (sameDayIndex >= 0) {
@@ -717,32 +703,25 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
     return this.persistReviewLogs(normalized, logs);
   }
 
-  async updateReviewNote(word: string, at: string, note?: string) {
+  async updateImpression(word: string, impression?: string) {
     const normalized = this.normalizeWord(word);
-    if (!normalized || !at) {
-      throw new BadRequestException('word and at are required');
+    if (!normalized) {
+      throw new BadRequestException('word is required');
     }
     const existing = await this.dictionaryModel
-      .findOne({ word: normalized }, { word: 1, reviewLogs: 1 })
+      .findOne({ word: normalized }, { _id: 1 })
       .lean();
     if (!existing) {
       throw new BadRequestException('word not found');
     }
-
-    const targetIso = new Date(at).toISOString();
-    const trimmed = typeof note === 'string' ? note.trim() : '';
-    const logs = (Array.isArray(existing.reviewLogs) ? existing.reviewLogs : []).map((item) => {
-      if (new Date(item.at).toISOString() !== targetIso) return item;
-      if (item.action !== 'remember') return item;
-      const next = {
-        action: item.action,
-        at: item.at,
-        daysSinceFirst: item.daysSinceFirst,
-      } as { action: DictionaryReviewAction; at: Date; daysSinceFirst: number; note?: string };
-      if (trimmed) next.note = trimmed;
-      return next;
-    });
-    return this.persistReviewLogs(normalized, logs);
+    const trimmed = typeof impression === 'string' ? impression.trim() : '';
+    const update = trimmed
+      ? { $set: { impression: trimmed } }
+      : { $unset: { impression: '' } };
+    const doc = await this.dictionaryModel
+      .findOneAndUpdate({ word: normalized }, update, { new: true })
+      .lean();
+    return this.formatWordStats(normalized, doc);
   }
 
   async deleteReviewLog(word: string, at: string) {
@@ -1331,13 +1310,9 @@ class DictionaryController {
   }
 
   @Public()
-  @Post('review/note')
-  async updateReviewNote(@Body() dto: { word?: string; at?: string; note?: string }) {
-    return this.dictionaryService.updateReviewNote(
-      dto?.word || '',
-      dto?.at || '',
-      dto?.note,
-    );
+  @Post('impression')
+  async updateImpression(@Body() dto: { word?: string; impression?: string }) {
+    return this.dictionaryService.updateImpression(dto?.word || '', dto?.impression);
   }
 
   @Public()

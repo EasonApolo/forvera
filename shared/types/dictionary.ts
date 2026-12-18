@@ -92,7 +92,6 @@ export interface DictionaryReviewLog {
   action: DictionaryReviewAction
   at: string | number | Date
   daysSinceFirst?: number
-  note?: string
 }
 
 export interface WordProficiencyInput {
@@ -117,7 +116,6 @@ export interface DictionaryProficiencyStep {
   action: DictionaryReviewAction
   at: string
   daysSinceFirst: number
-  note?: string
   proficiencyBefore: number
   proficiencyAfter: number
   delta: number
@@ -163,7 +161,6 @@ export function calculateWordProficiencyTimeline(
           action: log.action,
           ts: parseTimestamp(log.at),
           daysSinceFirst: log.daysSinceFirst,
-          note: typeof log.note === 'string' && log.note.trim() ? log.note.trim() : undefined,
         }))
         .filter((log) => log.ts > 0)
         .sort((a, b) => a.ts - b.ts)
@@ -217,7 +214,6 @@ export function calculateWordProficiencyTimeline(
           ? log.daysSinceFirst
           : Math.floor((log.ts - baseTs) / 86400000),
       ),
-      ...(log.action === 'remember' && log.note ? { note: log.note } : {}),
       proficiencyBefore,
       proficiencyAfter,
       delta: proficiencyAfter - proficiencyBefore,
