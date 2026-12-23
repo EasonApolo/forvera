@@ -22,6 +22,12 @@ eason-s.life {
 		reverse_proxy localhost:10001
 	}
 
+	# auto-chess subpath -> Vite (10002)
+	redir /auto-chess /auto-chess/ 308
+	handle /auto-chess/* {
+		reverse_proxy localhost:10002
+	}
+
 	# 其余所有请求交给前端静态服务(10000)，SPA 路由由前端处理
 	handle {
 		reverse_proxy localhost:10000
