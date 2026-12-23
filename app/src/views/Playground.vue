@@ -12,6 +12,7 @@ const defaultCardOrder = [
   'taxonomy',
   'daily',
   'game',
+  'autoChess',
   'rating',
   'mihoyo',
 ]
@@ -43,6 +44,7 @@ const cardMap: PlaygroundCard[] = [
     ],
   },
   { key: 'game', type: 'route', title: '🎮Games', content: 'game' },
+  { key: 'autoChess', type: 'href', title: '♟️Auto-Chess', content: 'https://eason-s.life/auto-chess' },
   { key: 'rating', type: 'route', title: '⭐Rating', content: 'rating' },
   {
     key: 'mihoyo',
