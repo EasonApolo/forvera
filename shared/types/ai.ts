@@ -1,4 +1,4 @@
-export type AiProviderType = 'gemini' | 'deepseek';
+export type AiProviderType = 'gemini' | 'deepseek' | 'agy';
 
 export interface AiGenerateOptions {
   prompt: string;

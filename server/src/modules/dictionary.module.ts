@@ -25,11 +25,21 @@ import {
   DictionaryWordAnalysis,
 } from 'shared/types/dictionary';
 import { Response } from 'express';
-import { AiModule, AiService } from './ai.module';
+import { AiModule, AiProviderType, AiService } from './ai.module';
 
 const DICTIONARY_MODEL_NAME = 'DictionaryRecord';
 const DICTIONARY_LEARNING_MODEL_NAME = 'DictionaryLearning';
 const DICTIONARY_BIZ_ID = 'dictionary_look_up_word';
+/**
+ * 可选环境变量强制覆盖词典模块 provider；
+ * 未设置时传 undefined，由 AiService 根据用户表 settings.aiSetting.provider 动态选择。
+ */
+const DICTIONARY_AI_PROVIDER: AiProviderType | undefined =
+  process.env.DICTIONARY_AI_PROVIDER === 'gemini' ||
+  process.env.DICTIONARY_AI_PROVIDER === 'deepseek' ||
+  process.env.DICTIONARY_AI_PROVIDER === 'agy'
+    ? process.env.DICTIONARY_AI_PROVIDER
+    : undefined;
 
 interface DictionaryDocument extends Document {
   word: string;
@@ -389,6 +399,7 @@ class DictionaryService implements OnModuleInit, OnModuleDestroy {
       const knownCategoryPaths = await this.getKnownCategoryPaths(30, targetWord);
       await this.aiService.runHeadless({
         bizId: DICTIONARY_BIZ_ID,
+        modelId: DICTIONARY_AI_PROVIDER,
         question: targetWord,
         prompt: this.buildPrompt({ word: targetWord, knownCategoryPaths }),
         schema: WordAnalysisSchema,
@@ -1243,6 +1254,7 @@ class DictionaryController {
       recordId: existingRecord ? saved.aiRecordId : undefined,
       regenerate: !!data.isRegenerate,
       bizId: DICTIONARY_BIZ_ID,
+      modelId: DICTIONARY_AI_PROVIDER,
       question: word,
       prompt: this.dictionaryService.buildPrompt({ word, knownCategoryPaths }),
       schema: WordAnalysisSchema,

@@ -2,7 +2,14 @@ import { EventEmitter } from 'events';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { MongooseModule } from '@nestjs/mongoose';
 import { model, Schema } from 'mongoose';
-import { AiModule, AiService, classifyAiError } from './ai.module';
+import {
+  AiModule,
+  AiService,
+  AgyProvider,
+  classifyAiError,
+  extractAgyOutput,
+  toStandardJsonSchema,
+} from './ai.module';
 
 describe('classifyAiError', () => {
   it('treats upstream HTTP statuses as api errors', () => {
@@ -282,5 +289,211 @@ describe('AiService.stream', () => {
       { $set: expect.objectContaining({ status: 'error' }) },
     );
     expect(res.write).toHaveBeenCalledWith(expect.stringContaining('"status":"error"'));
+  });
+
+  it('routes agy provider requests to AgyProvider', async () => {
+    const callOrder: string[] = [];
+    const model = {
+      findById: jest.fn(() => ({ lean: async () => null })),
+      findOne: jest.fn(() => ({ sort: () => ({ lean: async () => null }) })),
+      create: jest.fn(async (data) => ({ ...data, _id: 'agy-record' })),
+      updateOne: jest.fn(async (_filter, update) => {
+        if (update?.$set?.status === 'done') callOrder.push('db-saved');
+        return {};
+      }),
+    };
+    const apiProvider = { generateStream: jest.fn() };
+    const agyProvider = {
+      generateStream: jest.fn(async function* (opts: any) {
+        opts.onConversationId?.('agy-conv-1');
+        yield { text: '{"value":42}' };
+        yield { done: true };
+      }),
+      deleteConversation: jest.fn(async (id: string) => {
+        callOrder.push(`delete:${id}`);
+      }),
+    };
+    const service = new AiService(
+      model as any,
+      apiProvider as any,
+      apiProvider as any,
+      agyProvider as any,
+    );
+    const res = makeResponse();
+    await service.stream({
+      bizId: 'dictionary_look_up_word',
+      modelId: 'agy',
+      prompt: 'test',
+      schema: {},
+      res: res as any,
+      onDone: async () => {
+        callOrder.push('onDone');
+      },
+    });
+    await new Promise(setImmediate);
+
+    expect(model.create).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'agy', modelId: 'agy-cli' }),
+    );
+    expect(apiProvider.generateStream).not.toHaveBeenCalled();
+    expect(agyProvider.generateStream).toHaveBeenCalledTimes(1);
+    expect(model.updateOne).toHaveBeenCalledWith(
+      { _id: 'agy-record' },
+      { $set: expect.objectContaining({ status: 'done', content: '{\n  "value": 42\n}' }) },
+    );
+    expect(callOrder).toEqual(['db-saved', 'onDone', 'delete:agy-conv-1']);
+  });
+
+  it('selects provider from user settings.aiSetting.provider when modelId is omitted', async () => {
+    const model = {
+      findById: jest.fn(() => ({ lean: async () => null })),
+      findOne: jest.fn(() => ({ sort: () => ({ lean: async () => null }) })),
+      create: jest.fn(async (data) => ({ ...data, _id: 'user-pref-record' })),
+      updateOne: jest.fn(async () => ({})),
+    };
+    const userModel = {
+      findById: jest.fn(() => ({ select: () => ({ lean: async () => ({ settings: { aiSetting: { provider: 'agy' } } }) }) })),
+      findOne: jest.fn(() => ({ select: () => ({ lean: async () => ({ settings: { aiSetting: { provider: 'agy' } } }) }) })),
+    };
+    const apiProvider = { generateStream: jest.fn() };
+    const agyProvider = {
+      generateStream: jest.fn(async function* () {
+        yield { text: '{"ok":true}' };
+        yield { done: true };
+      }),
+    };
+    const service = new AiService(
+      model as any,
+      apiProvider as any,
+      apiProvider as any,
+      agyProvider as any,
+      userModel as any,
+    );
+    const res = makeResponse();
+    await service.stream({
+      bizId: 'dictionary_look_up_word',
+      prompt: 'test',
+      schema: {},
+      res: res as any,
+    });
+    await new Promise(setImmediate);
+
+    expect(model.create).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'agy', modelId: 'agy-cli' }),
+    );
+    expect(apiProvider.generateStream).not.toHaveBeenCalled();
+    expect(agyProvider.generateStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AgyProvider helpers', () => {
+  it('converts @google/genai schema types and nullable fields to standard JSON Schema', () => {
+    expect(
+      toStandardJsonSchema({
+        type: 'OBJECT',
+        properties: {
+          word: { type: 'STRING' },
+          note: { type: 'STRING', nullable: true },
+          items: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        },
+        required: ['word'],
+      }),
+    ).toEqual({
+      type: 'object',
+      properties: {
+        word: { type: 'string' },
+        note: { type: ['string', 'null'] },
+        items: { type: 'array', items: { type: 'number' } },
+      },
+      required: ['word'],
+    });
+  });
+
+  it('extracts structured_output, fenced result text, and auth errors from agy output', () => {
+    expect(
+      extractAgyOutput(JSON.stringify({ structured_output: { word: 'cat' } }), true),
+    ).toEqual({ text: '{"word":"cat"}' });
+
+    expect(
+      extractAgyOutput(
+        JSON.stringify({ result: '```json\n{"word":"dog"}\n```' }),
+        true,
+      ),
+    ).toEqual({ text: '{"word":"dog"}' });
+
+    expect(
+      extractAgyOutput('Authentication required. Please visit the URL to log in:', true),
+    ).toEqual({
+      error: 'agy 未登录或登录态不可用，请先在终端完成 agy 登录',
+      errorType: 'api',
+    });
+
+    expect(
+      extractAgyOutput(JSON.stringify({ is_error: true, error: 'ETIMEDOUT' }), true),
+    ).toEqual({ error: 'ETIMEDOUT', errorType: 'network' });
+  });
+
+  it('streams text_delta from stream-json and passes 7890 proxy env vars', async () => {
+    const childProcess = require('child_process');
+    const mockStdout = new EventEmitter();
+    const mockStderr = new EventEmitter();
+    const mockChild = Object.assign(new EventEmitter(), {
+      stdout: mockStdout,
+      stderr: mockStderr,
+      kill: jest.fn(),
+    });
+    const spawnSpy = jest.spyOn(childProcess, 'spawn').mockImplementation(() => {
+      setImmediate(() => {
+        mockStdout.emit(
+          'data',
+          Buffer.from(
+            [
+              JSON.stringify({ event: 'init', conversation_id: 'c1' }),
+              JSON.stringify({
+                event: 'step_update',
+                step_update: { step_type: 'agent_response', text_delta: '{"ok":' },
+              }),
+              JSON.stringify({
+                event: 'step_update',
+                step_update: { step_type: 'agent_response', text_delta: 'true}' },
+              }),
+              JSON.stringify({
+                event: 'result',
+                result: { status: 'SUCCESS', structured_output: { ok: true } },
+              }),
+            ].join('\n') + '\n',
+          ),
+        );
+        mockChild.emit('close', 0);
+      });
+      return mockChild;
+    });
+
+    try {
+      const provider = new AgyProvider();
+      const onConversationId = jest.fn();
+      const chunks = [];
+      for await (const chunk of provider.generateStream({
+        prompt: 'hello',
+        schema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } } },
+        onConversationId,
+      })) {
+        chunks.push(chunk);
+      }
+      expect(chunks).toEqual([{ text: '{"ok":' }, { text: 'true}' }, { done: true }]);
+      expect(onConversationId).toHaveBeenCalledWith('c1');
+      const [, args, spawnOpts] = spawnSpy.mock.calls[0] as [
+        string,
+        string[],
+        { env: NodeJS.ProcessEnv },
+      ];
+      expect(args).toEqual(
+        expect.arrayContaining(['-p', '--output-format', 'stream-json', '--model', 'gemini-4-hydrogen-low', '--json-schema']),
+      );
+      expect(spawnOpts.env.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+      expect(spawnOpts.env.HTTP_PROXY).toBe('http://127.0.0.1:7890');
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });

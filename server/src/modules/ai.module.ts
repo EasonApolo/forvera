@@ -16,10 +16,14 @@ import { Document, Model, Schema, isValidObjectId } from 'mongoose';
 import { InjectModel, MongooseModule } from '@nestjs/mongoose';
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
+import { spawn } from 'child_process';
+import { existsSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import { UserSchema } from './user.module';
 
 // ===================== 类型 =====================
-export type AiProviderType = 'gemini' | 'deepseek';
+export type AiProviderType = 'gemini' | 'deepseek' | 'agy';
 type AiStreamStatus = 'connecting' | 'pending' | 'streaming' | 'done' | 'error';
 /** 连接失败（网络问题）还是上游 API 报错 */
 export type AiErrorType = 'network' | 'api';
@@ -47,7 +51,122 @@ export const classifyAiError = (err: any): AiErrorType => {
 const MODEL_IDS: Record<AiProviderType, string> = {
   gemini: 'gemini-2.5-flash',
   deepseek: 'deepseek-chat',
+  agy: 'agy-cli',
 };
+
+const DEFAULT_AGY_PROXY_URL = 'http://127.0.0.1:7890';
+const DEFAULT_AGY_TIMEOUT_MS = 180_000;
+const DEFAULT_AGY_MODEL = 'gemini-4-hydrogen-low';
+
+/**
+ * 将 @google/genai 的 Schema（Type.OBJECT / nullable 等）转为标准 JSON Schema，
+ * 供 `agy -p --json-schema` 使用。
+ */
+export function toStandardJsonSchema(input: any): any {
+  if (!input || typeof input !== 'object') return input;
+  if (Array.isArray(input)) return input.map(toStandardJsonSchema);
+
+  const out: Record<string, any> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'nullable') continue;
+    if (key === 'type' && typeof value === 'string') {
+      out.type = value.toLowerCase();
+      continue;
+    }
+    if (key === 'properties' && value && typeof value === 'object') {
+      const props: Record<string, any> = {};
+      for (const [propKey, propVal] of Object.entries(value)) {
+        props[propKey] = toStandardJsonSchema(propVal);
+      }
+      out.properties = props;
+      continue;
+    }
+    if (key === 'items') {
+      out.items = toStandardJsonSchema(value);
+      continue;
+    }
+    out[key] = value;
+  }
+  if (input.nullable && typeof out.type === 'string') {
+    out.type = [out.type, 'null'];
+  }
+  return out;
+}
+
+export function resolveAgyBinary(): string {
+  const configured = `${process.env.AGY_BIN || ''}`.trim();
+  if (configured) return configured;
+  const localBin = join(homedir(), '.local', 'bin', 'agy');
+  if (existsSync(localBin)) return localBin;
+  return 'agy';
+}
+
+export function extractAgyOutput(
+  stdout: string,
+  hasSchema: boolean,
+): { text?: string; error?: string; errorType?: AiErrorType } {
+  const trimmed = `${stdout || ''}`.trim();
+  if (!trimmed) {
+    return { error: 'agy returned empty output', errorType: 'api' };
+  }
+  if (/Authentication required|Please sign in/i.test(trimmed)) {
+    return {
+      error: 'agy 未登录或登录态不可用，请先在终端完成 agy 登录',
+      errorType: 'api',
+    };
+  }
+
+  let envelope: any = null;
+  try {
+    envelope = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        envelope = JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        envelope = null;
+      }
+    }
+  }
+
+  if (envelope && typeof envelope === 'object') {
+    if (envelope.is_error || envelope.error) {
+      const msg =
+        typeof envelope.error === 'string'
+          ? envelope.error
+          : envelope.error?.message || envelope.result || 'agy execution failed';
+      return { error: String(msg), errorType: classifyAiError(msg) };
+    }
+    if (envelope.structured_output !== undefined && envelope.structured_output !== null) {
+      return {
+        text:
+          typeof envelope.structured_output === 'string'
+            ? envelope.structured_output
+            : JSON.stringify(envelope.structured_output),
+      };
+    }
+    if (typeof envelope.result === 'string') {
+      const resultText = envelope.result.trim();
+      return { text: hasSchema ? stripCodeFence(resultText) : resultText };
+    }
+    if (typeof envelope.response === 'string') {
+      const respText = envelope.response.trim();
+      return { text: hasSchema ? stripCodeFence(respText) : respText };
+    }
+    if (hasSchema && !('status' in envelope) && !('type' in envelope)) {
+      return { text: JSON.stringify(envelope) };
+    }
+  }
+
+  return { text: hasSchema ? stripCodeFence(trimmed) : trimmed };
+}
+
+function stripCodeFence(text: string): string {
+  const match = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : text;
+}
 
 export interface LlmStreamChunk {
   text?: string;
@@ -74,6 +193,7 @@ interface AiProviderOptions {
   schema?: object;
   systemInstruction?: string;
   userId?: string;
+  onConversationId?: (conversationId: string) => void;
 }
 
 export interface AiRecordDocument extends Document {
@@ -275,6 +395,281 @@ class DeepSeekProvider {
   }
 }
 
+@Injectable()
+export class AgyProvider {
+  private readonly logger = new Logger(AgyProvider.name);
+
+  async *generateStream(
+    options: AiProviderOptions,
+  ): AsyncGenerator<LlmStreamChunk> {
+    const bin = resolveAgyBinary();
+    const proxyUrl = `${
+      process.env.AGY_PROXY_URL ||
+      process.env.HTTPS_PROXY ||
+      process.env.HTTP_PROXY ||
+      DEFAULT_AGY_PROXY_URL
+    }`.trim();
+    const timeoutMs = Number(process.env.AGY_TIMEOUT_MS) || DEFAULT_AGY_TIMEOUT_MS;
+    const timeoutSec = Math.max(10, Math.ceil(timeoutMs / 1000));
+    const modelOverride =
+      `${process.env.AGY_MODEL || ''}`.trim() ||
+      (options.model && options.model !== MODEL_IDS.agy ? options.model : DEFAULT_AGY_MODEL);
+
+    const noToolsHint =
+      'Do not call any tools, do not search the web, and do not read/write files. Answer directly from your knowledge in a single response.';
+    const promptParts = [noToolsHint];
+    if (options.systemInstruction) promptParts.push(options.systemInstruction);
+    promptParts.push(options.prompt);
+    const promptText = promptParts.join('\n\n');
+
+    const args = [
+      '-p',
+      promptText,
+      '--output-format',
+      'stream-json',
+      '--disable-slash-commands',
+      '--print-timeout',
+      `${timeoutSec}s`,
+      '--model',
+      modelOverride,
+    ];
+
+    const hasEffortSuffix = /-(none|low|medium|high|xhigh|max)$/i.test(modelOverride);
+    const effort = `${process.env.AGY_EFFORT || ''}`.trim();
+    if (effort && !hasEffortSuffix) {
+      args.push('--effort', effort);
+    }
+
+    if (options.schema) {
+      args.push('--json-schema', JSON.stringify(toStandardJsonSchema(options.schema)));
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HTTPS_PROXY: proxyUrl,
+      HTTP_PROXY: proxyUrl,
+      ALL_PROXY: proxyUrl,
+      https_proxy: proxyUrl,
+      http_proxy: proxyUrl,
+      all_proxy: proxyUrl,
+    };
+
+    const queue: LlmStreamChunk[] = [];
+    let notify: (() => void) | null = null;
+    let done = false;
+    let emittedText = false;
+    let reportedConversationId = false;
+    let buffer = '';
+    let stderr = '';
+    let rawStdout = '';
+
+    const reportConversationId = (id: unknown) => {
+      if (reportedConversationId || typeof id !== 'string') return;
+      const trimmedId = id.trim();
+      if (!trimmedId) return;
+      reportedConversationId = true;
+      options.onConversationId?.(trimmedId);
+    };
+
+    const push = (chunk: LlmStreamChunk) => {
+      queue.push(chunk);
+      if (notify) {
+        const wake = notify;
+        notify = null;
+        wake();
+      }
+    };
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let evt: any;
+      try {
+        evt = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+
+      if (evt?.event === 'init') {
+        reportConversationId(evt?.conversation_id);
+        return;
+      }
+
+      if (evt?.event === 'step_update') {
+        reportConversationId(evt?.step_update?.conversation_id);
+        const delta = evt?.step_update?.text_delta;
+        if (typeof delta === 'string' && delta.length > 0 && evt?.step_update?.step_type === 'agent_response') {
+          emittedText = true;
+          push({ text: delta });
+        }
+        return;
+      }
+
+      if (evt?.event === 'result' && evt?.result) {
+        const res = evt.result;
+        reportConversationId(res.conversation_id);
+        if (res.is_error || res.error || (res.status && res.status !== 'SUCCESS')) {
+          const msg =
+            typeof res.error === 'string'
+              ? res.error
+              : res.error?.message || res.status || 'agy execution failed';
+          push({ error: String(msg), errorType: classifyAiError(msg) });
+          return;
+        }
+        if (!emittedText) {
+          if (res.structured_output !== undefined && res.structured_output !== null) {
+            emittedText = true;
+            push({
+              text:
+                typeof res.structured_output === 'string'
+                  ? res.structured_output
+                  : JSON.stringify(res.structured_output),
+            });
+          } else if (typeof res.response === 'string' && res.response.trim()) {
+            emittedText = true;
+            push({ text: options.schema ? stripCodeFence(res.response.trim()) : res.response.trim() });
+          } else if (typeof res.result === 'string' && res.result.trim()) {
+            emittedText = true;
+            push({ text: options.schema ? stripCodeFence(res.result.trim()) : res.result.trim() });
+          }
+        }
+      }
+    };
+
+    const child = spawn(bin, args, {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const timer = setTimeout(() => {
+      this.logger.warn(`agy timed out after ${Math.round((timeoutMs + 5_000) / 1000)}s`);
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 2_000).unref?.();
+      push({
+        error: `agy timed out after ${Math.round((timeoutMs + 5_000) / 1000)}s`,
+        errorType: 'network',
+      });
+    }, timeoutMs + 5_000);
+    timer.unref?.();
+
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      rawStdout += text;
+      buffer += text;
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        handleLine(line);
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      this.logger.error(`Failed to spawn agy (${bin}): ${err.message}`);
+      push({
+        error: `Failed to spawn agy (${bin}): ${err.message}`,
+        errorType: classifyAiError(err),
+      });
+      done = true;
+      push({ done: true });
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (buffer.trim()) {
+        handleLine(buffer);
+        buffer = '';
+      }
+      if (code !== 0) {
+        const combined = `${stderr || rawStdout}`.trim();
+        if (/Authentication required|Please sign in/i.test(combined)) {
+          push({
+            error: 'agy 未登录或登录态不可用，请先在终端完成 agy 登录',
+            errorType: 'api',
+          });
+        } else {
+          this.logger.warn(`agy exited with code ${code}: ${combined.slice(0, 300)}`);
+          push({
+            error: combined || `agy exited with code ${code}`,
+            errorType: classifyAiError(combined),
+          });
+        }
+      } else if (!emittedText) {
+        const parsed = extractAgyOutput(rawStdout, Boolean(options.schema));
+        if (parsed.error) {
+          push({ error: parsed.error, errorType: parsed.errorType || classifyAiError(parsed.error) });
+        } else if (parsed.text) {
+          push({ text: parsed.text });
+        }
+      }
+      done = true;
+      push({ done: true });
+    });
+
+    while (true) {
+      if (queue.length === 0) {
+        if (done) break;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+      while (queue.length > 0) {
+        const item = queue.shift()!;
+        yield item;
+        if (item.error || item.done) {
+          return;
+        }
+      }
+    }
+  }
+
+  deleteConversation(conversationId: string): Promise<void> {
+    const id = `${conversationId || ''}`.trim();
+    if (!id) return Promise.resolve();
+    const bin = resolveAgyBinary();
+    const proxyUrl = `${
+      process.env.AGY_PROXY_URL ||
+      process.env.HTTPS_PROXY ||
+      process.env.HTTP_PROXY ||
+      DEFAULT_AGY_PROXY_URL
+    }`.trim();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HTTPS_PROXY: proxyUrl,
+      HTTP_PROXY: proxyUrl,
+      ALL_PROXY: proxyUrl,
+      https_proxy: proxyUrl,
+      http_proxy: proxyUrl,
+      all_proxy: proxyUrl,
+    };
+
+    return new Promise((resolve) => {
+      let stderr = '';
+      const child = spawn(bin, ['conversations', 'clean', id, '--yes'], {
+        env,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        this.logger.warn(`Failed to clean agy conversation ${id}: ${err.message}`);
+        resolve();
+      });
+      child.on('close', (code) => {
+        if (code !== 0) {
+          this.logger.warn(`agy conversations clean ${id} exited with code ${code}: ${stderr.trim()}`);
+        }
+        resolve();
+      });
+    });
+  }
+}
+
 // ===================== Service =====================
 @Injectable()
 export class AiService {
@@ -286,7 +681,32 @@ export class AiService {
     private readonly aiRecordModel: Model<AiRecordDocument>,
     private readonly gemini: GeminiProvider,
     private readonly deepseek: DeepSeekProvider,
+    private readonly agy?: AgyProvider,
+    @InjectModel('User')
+    private readonly userModel?: Model<any>,
   ) {}
+
+  private isSupportedProvider(value: unknown): value is AiProviderType {
+    return value === 'gemini' || value === 'deepseek' || value === 'agy';
+  }
+
+  private async resolveConfiguredProvider(userId?: string): Promise<AiProviderType | undefined> {
+    if (!this.userModel) return undefined;
+    if (userId && isValidObjectId(userId)) {
+      const user = await this.userModel
+        .findById(userId)
+        .select('settings.aiSetting.provider')
+        .lean();
+      const configured = (user as any)?.settings?.aiSetting?.provider;
+      if (this.isSupportedProvider(configured)) return configured;
+    }
+    const fallbackUser = await this.userModel
+      .findOne({ 'settings.aiSetting.provider': { $in: ['gemini', 'deepseek', 'agy'] } })
+      .select('settings.aiSetting.provider')
+      .lean();
+    const fallback = (fallbackUser as any)?.settings?.aiSetting?.provider;
+    return this.isSupportedProvider(fallback) ? fallback : undefined;
+  }
 
   private getEmitter(recordId: string): EventEmitter {
     let em = this.emitters.get(recordId);
@@ -312,6 +732,12 @@ export class AiService {
 
   private getProvider(provider: AiProviderType) {
     if (provider === 'deepseek') return this.deepseek;
+    if (provider === 'agy') {
+      if (!this.agy) {
+        throw new BadRequestException('AgyProvider is not configured');
+      }
+      return this.agy;
+    }
     return this.gemini;
   }
 
@@ -321,12 +747,14 @@ export class AiService {
     prompt,
     temperature,
     schema,
+    onConversationId,
   }: {
     provider: AiProviderType;
     modelId: AiRecordDocument['modelId'];
     prompt: string;
     temperature?: number;
     schema?: object;
+    onConversationId?: (conversationId: string) => void;
   }): AsyncGenerator<LlmStreamChunk> {
     const impl = this.getProvider(provider);
 
@@ -336,6 +764,7 @@ export class AiService {
         prompt,
         schema,
         temperature: temperature ?? 0.2,
+        onConversationId,
       })) {
         yield chunk;
       }
@@ -362,7 +791,7 @@ export class AiService {
     const { recordId } = params;
     const maxAttempts = 3;
 
-    const finishSuccess = async (content: string) => {
+    const finishSuccess = async (content: string, agyConversationId?: string) => {
       await this.aiRecordModel.updateOne(
         { _id: recordId },
         {
@@ -376,15 +805,25 @@ export class AiService {
       await this.invokeOnDone(params.onDone, recordId, content);
       this.emit(recordId, params.modelId, { status: 'done', content });
       this.releaseEmitter(recordId);
+      // 仅在结果与业务关联数据全部落库后，才清理对应的 agy 会话记录
+      if (params.provider === 'agy' && agyConversationId) {
+        void this.agy?.deleteConversation?.(agyConversationId);
+      }
     };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let fullText = '';
       let streamingStarted = false;
+      let agyConversationId: string | undefined;
 
       try {
         // record 创建时即为 connecting；收到第一个 chunk 才代表连接已建立、开始生成
-        for await (const chunk of this.streamGenerate(params)) {
+        for await (const chunk of this.streamGenerate({
+          ...params,
+          onConversationId: (id) => {
+            agyConversationId = id;
+          },
+        })) {
           if (chunk.text) {
             const isFirstChunk = !streamingStarted;
             if (isFirstChunk) {
@@ -424,22 +863,25 @@ export class AiService {
             });
             await this.invokeOnError(params.onError, recordId, chunk.error);
             this.releaseEmitter(recordId);
+            if (params.provider === 'agy' && agyConversationId) {
+              void this.agy?.deleteConversation?.(agyConversationId);
+            }
             return;
           }
           if (chunk.done) {
             const content = params.schema
-              ? JSON.stringify(JSON.parse(fullText), null, 2)
+              ? JSON.stringify(JSON.parse(stripCodeFence(fullText.trim())), null, 2)
               : fullText;
-            await finishSuccess(content);
+            await finishSuccess(content, agyConversationId);
             return;
           }
         }
 
         // 模型没抛 done 时兜底
         const content = params.schema
-          ? JSON.stringify(JSON.parse(fullText), null, 2)
+          ? JSON.stringify(JSON.parse(stripCodeFence(fullText.trim())), null, 2)
           : fullText;
-        await finishSuccess(content);
+        await finishSuccess(content, agyConversationId);
         return;
       } catch (err: any) {
         const message = `${err?.message || err || ''}`;
@@ -448,7 +890,7 @@ export class AiService {
           if (params.schema && fullText.trim()) {
             try {
               const content = JSON.stringify(JSON.parse(fullText), null, 2);
-              await finishSuccess(content);
+              await finishSuccess(content, agyConversationId);
               return;
             } catch {
               // JSON 确实未传完，走重试
@@ -486,6 +928,9 @@ export class AiService {
         });
         await this.invokeOnError(params.onError, recordId, err.message || 'AI failed');
         this.releaseEmitter(recordId);
+        if (params.provider === 'agy' && agyConversationId) {
+          void this.agy?.deleteConversation?.(agyConversationId);
+        }
         return;
       }
     }
@@ -597,8 +1042,11 @@ export class AiService {
     if (!prompt || !bizId) {
       throw new BadRequestException('bizId and prompt are required for a new request');
     }
-    const provider = params.modelId || previous?.provider || previous?.modelId || 'gemini';
-    if (provider !== 'gemini' && provider !== 'deepseek') {
+    const configuredProvider = !params.modelId
+      ? await this.resolveConfiguredProvider(params.userId || previous?.userId)
+      : undefined;
+    const provider = params.modelId || configuredProvider || previous?.provider || previous?.modelId || 'gemini';
+    if (!this.isSupportedProvider(provider)) {
       throw new BadRequestException('Unsupported AI provider');
     }
     const modelId = MODEL_IDS[provider];
@@ -639,8 +1087,11 @@ export class AiService {
     if (!params.prompt || !params.bizId) {
       throw new BadRequestException('bizId and prompt are required');
     }
-    const provider = params.modelId || 'gemini';
-    if (provider !== 'gemini' && provider !== 'deepseek') {
+    const configuredProvider = !params.modelId
+      ? await this.resolveConfiguredProvider(params.userId)
+      : undefined;
+    const provider = params.modelId || configuredProvider || 'gemini';
+    if (!this.isSupportedProvider(provider)) {
       throw new BadRequestException('Unsupported AI provider');
     }
     const modelId = MODEL_IDS[provider];
@@ -743,7 +1194,7 @@ export class AiController {
     ]),
   ],
   controllers: [AiController],
-  providers: [AiService, GeminiProvider, DeepSeekProvider],
+  providers: [AiService, GeminiProvider, DeepSeekProvider, AgyProvider],
   exports: [AiService],
 })
 export class AiModule {}

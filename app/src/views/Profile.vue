@@ -17,6 +17,7 @@ import { useToastStore } from '../store/toast'
 import { useThemeStore } from '../store/theme'
 import Modal from '../components/Modal.vue'
 import Input from '../components/Input.vue'
+import type { AiProviderType } from 'shared/types/ai'
 
 const [userStore, mainStore, postStore, writeStore, toastStore] = [
   useUserStore(),
@@ -107,18 +108,30 @@ const themeModeText = computed(() => {
 // AI 配置弹窗
 const showConfig = ref(false)
 const configLoading = ref(false)
-const configForm = ref({ geminiKey: '' })
+const configForm = ref<{ geminiKey: string; provider: AiProviderType }>({
+  geminiKey: '',
+  provider: 'gemini',
+})
+const providerOptions: { label: string; value: AiProviderType }[] = [
+  { label: 'AGY CLI (本地代理 7890)', value: 'agy' },
+  { label: 'Gemini API', value: 'gemini' },
+  { label: 'DeepSeek API', value: 'deepseek' },
+]
 
 const openConfig = async () => {
   showConfig.value = true
   const aiSetting = await userStore.getAiSetting()
   configForm.value.geminiKey = aiSetting.geminiKey || ''
+  configForm.value.provider = aiSetting.provider || 'gemini'
 }
 
 const saveConfig = async () => {
   configLoading.value = true
   try {
-    await userStore.setAiSetting({ geminiKey: configForm.value.geminiKey.trim() })
+    await userStore.setAiSetting({
+      geminiKey: configForm.value.geminiKey.trim(),
+      provider: configForm.value.provider,
+    })
     toastStore.showToast({ content: '已保存～', type: 'OK' })
     showConfig.value = false
   } catch {
@@ -203,6 +216,18 @@ const saveConfig = async () => {
     :confirm-loading="configLoading"
     @confirm="saveConfig"
   >
+    <div class="config-item">
+      <div class="label">AI 模型 / Provider</div>
+      <select v-model="configForm.provider" class="config-select">
+        <option
+          v-for="item in providerOptions"
+          :key="item.value"
+          :value="item.value"
+        >
+          {{ item.label }}
+        </option>
+      </select>
+    </div>
     <div class="config-item">
       <div class="label">Gemini Key</div>
       <Input v-model="configForm.geminiKey" placeholder="请输入 Gemini API Key" :password="true" />
@@ -303,9 +328,36 @@ const saveConfig = async () => {
   gap: 0.4rem;
   text-align: left;
 
+  & + .config-item {
+    margin-top: 0.85rem;
+  }
+
   .label {
     font-size: 13px;
     color: var(--text-secondary);
+  }
+
+  .config-select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid var(--border-light);
+    border-radius: 0.75rem;
+    font-size: 14px;
+    line-height: 1.2;
+    background: var(--bg);
+    color: var(--text);
+    transition: border-color 0.125s ease, background-color 0.125s ease;
+
+    &:hover {
+      border-color: var(--primary-color);
+    }
+
+    &:focus {
+      outline: none;
+      border-color: var(--primary-color);
+      background: var(--card-bg);
+    }
   }
 }
 

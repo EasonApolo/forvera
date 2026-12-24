@@ -405,6 +405,13 @@ export class UserService implements OnModuleInit {
     if (typeof dto?.geminiKey === 'string') {
       nextAi.geminiKey = dto.geminiKey.trim();
     }
+    if (
+      dto?.provider === 'gemini' ||
+      dto?.provider === 'deepseek' ||
+      dto?.provider === 'agy'
+    ) {
+      nextAi.provider = dto.provider;
+    }
 
     currentSettings.aiSetting = nextAi;
     (target as any).settings = currentSettings;

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict'
 
-// forvera 生产启动脚本（Node 版）：启动时先构建，再后台拉起 server 与 app。
-// 模式：默认(构建+启动) / --stop(仅停止)。挂了就挂了，不做自动重启。
+// forvera 启动脚本（Node 版）：默认先构建，再后台拉起 server / app / app-ssr（生产模式）。
+// 模式：默认(构建+生产启动) / --hmr(HMR 开发模式) / --stop(仅停止)。挂了就挂了，不做自动重启。
 
 const { execSync, spawn, spawnSync } = require('child_process')
 const fs = require('fs')
@@ -287,7 +287,7 @@ function useHttps(cfg) {
 }
 
 // ── 主流程 ──
-async function main() {
+async function main({ hmr = false } = {}) {
   loadEnv()
   const cfg = buildConfig()
 
@@ -324,21 +324,26 @@ async function main() {
   console.log('[deps] Installing app-ssr dependencies...')
   run('npm install', { cwd: SSR_DIR })
 
-  // [3/5] 构建前后端产物
-  console.log('[3/5] Building server, app, and app-ssr...')
-  console.log('[build] Building server...')
-  run('npm run build', { cwd: SERVER_DIR })
-  console.log('[build] Building app...')
-  run('npm run build', { cwd: APP_DIR })
-  console.log('[build] Building app-ssr...')
-  run('npm run build', { cwd: SSR_DIR })
+  // [3/5] 构建前后端产物（HMR 模式下跳过构建）
+  if (hmr) {
+    console.log('[3/5] HMR mode enabled, skipping production build...')
+  } else {
+    console.log('[3/5] Building server, app, and app-ssr...')
+    console.log('[build] Building server...')
+    run('npm run build', { cwd: SERVER_DIR })
+    console.log('[build] Building app...')
+    run('npm run build', { cwd: APP_DIR })
+    console.log('[build] Building app-ssr...')
+    run('npm run build', { cwd: SSR_DIR })
+  }
 
-  // [4/5] 后台启动 server 与 app（崩溃不自动重启）
-  console.log('[4/5] Starting services in background...')
+  // [4/5] 后台启动 server、app 与 app-ssr（崩溃不自动重启）
+  console.log(`[4/5] Starting services in background (${hmr ? 'HMR' : 'prod'} mode)...`)
   process.env.FORVERA_ROOT_DIR = ROOT_DIR
-  // 后端：直接后台运行
+  // 后端：HMR 模式使用 nest start --watch，生产模式运行构建产物
   const serverOut = fs.openSync(path.join(LOG_DIR, 'server.log'), 'a')
-  const serverChild = spawn('npm', ['run', 'start:prod'], {
+  const serverArgs = hmr ? ['run', 'start:dev'] : ['run', 'start:prod']
+  const serverChild = spawn('npm', serverArgs, {
     cwd: SERVER_DIR,
     detached: true,
     stdio: ['ignore', serverOut, serverOut],
@@ -347,28 +352,38 @@ async function main() {
   serverChild.unref()
   fs.writeFileSync(path.join(PID_DIR, 'server.pid'), String(serverChild.pid))
 
-  // 前端静态服务
+  // 前端 SPA：HMR 模式使用 Vite dev server，生产模式使用静态服务
   const appOut = fs.openSync(path.join(LOG_DIR, 'app.log'), 'a')
-  const appChild = spawn(process.execPath, [path.join(APP_DIR, 'serve-static.js')], {
-    cwd: APP_DIR,
-    detached: true,
-    stdio: ['ignore', appOut, appOut],
-    env: {
-      ...process.env,
-      APP_PORT: String(cfg.APP_PORT),
-      SERVER_PORT: String(cfg.SERVER_PORT),
-      CADDY_DOMAIN: cfg.CADDY_DOMAIN,
-      SSL_CERT_PATH: cfg.SSL_CERT_PATH,
-      SSL_KEY_PATH: cfg.SSL_KEY_PATH,
-      FORVERA_FORCE_HTTP: cfg.FORVERA_FORCE_HTTP,
-    },
-  })
+  const appChild = hmr
+    ? spawn('npm', ['run', 'dev', '--', '--host', '0.0.0.0', '--port', String(cfg.APP_PORT)], {
+        cwd: APP_DIR,
+        detached: true,
+        stdio: ['ignore', appOut, appOut],
+        env: process.env,
+      })
+    : spawn(process.execPath, [path.join(APP_DIR, 'serve-static.js')], {
+        cwd: APP_DIR,
+        detached: true,
+        stdio: ['ignore', appOut, appOut],
+        env: {
+          ...process.env,
+          APP_PORT: String(cfg.APP_PORT),
+          SERVER_PORT: String(cfg.SERVER_PORT),
+          CADDY_DOMAIN: cfg.CADDY_DOMAIN,
+          SSL_CERT_PATH: cfg.SSL_CERT_PATH,
+          SSL_KEY_PATH: cfg.SSL_KEY_PATH,
+          FORVERA_FORCE_HTTP: cfg.FORVERA_FORCE_HTTP,
+        },
+      })
   appChild.unref()
   fs.writeFileSync(path.join(PID_DIR, 'app.pid'), String(appChild.pid))
 
-  // 文章页 SSR
+  // 文章页 SSR：HMR 模式使用 next dev，生产模式使用 next start
   const ssrOut = fs.openSync(path.join(LOG_DIR, 'ssr.log'), 'a')
-  const ssrChild = spawn('npm', ['run', 'start', '--', '-p', String(cfg.SSR_PORT)], {
+  const ssrArgs = hmr
+    ? ['run', 'dev', '--', '-H', '0.0.0.0', '-p', String(cfg.SSR_PORT)]
+    : ['run', 'start', '--', '-p', String(cfg.SSR_PORT)]
+  const ssrChild = spawn('npm', ssrArgs, {
     cwd: SSR_DIR,
     detached: true,
     stdio: ['ignore', ssrOut, ssrOut],
@@ -401,29 +416,31 @@ async function main() {
     'server',
     `${proto}://127.0.0.1:${cfg.SERVER_PORT}/`,
     path.join(LOG_DIR, 'server.log'),
-    20,
-    insecure
-  )
-  const appOk = await waitForHttp(
-    'app',
-    `${proto}://127.0.0.1:${cfg.APP_PORT}/`,
-    path.join(LOG_DIR, 'app.log'),
-    20,
+    hmr ? 45 : 20,
     insecure
   )
   const ssrOk = await waitForHttp(
     'ssr',
     `http://127.0.0.1:${cfg.SSR_PORT}/`,
     path.join(LOG_DIR, 'ssr.log'),
-    30,
+    hmr ? 45 : 30,
     false
+  )
+  const appOk = await waitForHttp(
+    'app',
+    `${hmr ? 'http' : proto}://127.0.0.1:${cfg.APP_PORT}/`,
+    path.join(LOG_DIR, 'app.log'),
+    20,
+    hmr ? false : insecure
   )
   if (!serverOk || !appOk || !ssrOk) {
     throw new Error('health check failed')
   }
 
-  // 前后端就绪后生成 SEO 产物：首页注入隐藏文章链接 + sitemap.xml（SPA 首屏是空壳，这些让爬虫第一波抓取就能发现文章）
-  await buildSeoArtifacts(cfg, proto, insecure)
+  // 生产模式下生成 SEO 产物：首页注入隐藏文章链接 + sitemap.xml
+  if (!hmr) {
+    await buildSeoArtifacts(cfg, proto, insecure)
+  }
 
   // [5/5] 配置 Caddy（仅在 root + systemctl 环境下安装并加载配置）
   console.log('[5/5] Configuring Caddy...')
@@ -461,7 +478,7 @@ if (mode === '--stop') {
   stop()
   process.exit(0)
 } else {
-  main().catch(err => {
+  main({ hmr: mode === '--hmr' }).catch(err => {
     console.error(err)
     process.exit(1)
   })
