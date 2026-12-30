@@ -52,6 +52,7 @@ type DietDay = {
   totalCalories: number
   totalNegativeCalories: number
   recordCount: number
+  movingAvgCalories?: number | null
 }
 
 type DietSummary = {
@@ -233,6 +234,12 @@ const chartDays = computed<DietDay[]>(() => {
       if (rounded > 0) totalCalories = rounded
       else if (rounded < 0) totalNegativeCalories = roundTenth(Math.abs(rounded))
     }
+    const maValues = days
+      .map(day => day.movingAvgCalories)
+      .filter((v): v is number => v != null && Number.isFinite(v))
+    const movingAvgCalories = maValues.length
+      ? roundTenth(maValues.reduce((sum, v) => sum + v, 0) / maValues.length)
+      : null
     const monday = dayKeyToDate(weekKey)
     weeks.push({
       dayKey: weekKey,
@@ -240,11 +247,17 @@ const chartDays = computed<DietDay[]>(() => {
       totalCalories,
       totalNegativeCalories,
       recordCount: counted.reduce((sum, day) => sum + (day.recordCount || 0), 0),
+      movingAvgCalories,
     })
   }
   return weeks
 })
-const maxDayCalories = computed(() => Math.max(...chartDays.value.map(day => Math.max(0, day.totalCalories)), 1))
+const maxDayCalories = computed(() =>
+  Math.max(
+    ...chartDays.value.map(day => Math.max(0, day.totalCalories, day.movingAvgCalories ?? 0)),
+    1,
+  ),
+)
 // 纵轴上限至少包含每日标准和每日代谢，保证两条参考线始终画在图内
 const maxCalories = computed(() => Math.max(maxDayCalories.value, dietConfig.value.standardCalories, dietConfig.value.dailyMetabolism))
 const toBottomPercent = (value: number) => {
@@ -949,6 +962,52 @@ const weightPoints = computed(() => weightChart.value.inner)
 
 const weightPolyline = computed(() => weightChart.value.line)
 
+/** 30日移动平均每日净热量曲线（SVG 平滑三次贝塞尔路径，纵轴与热量柱子一致） */
+const calorieMovingAvgPath = computed(() => {
+  const days = chartDays.value
+  const n = days.length
+  if (!n) return ''
+
+  const segments: Array<Array<{ x: number; y: number }>> = []
+  let current: Array<{ x: number; y: number }> = []
+
+  days.forEach((day, index) => {
+    const val = day.movingAvgCalories
+    if (val == null || !Number.isFinite(val)) {
+      if (current.length) {
+        segments.push(current)
+        current = []
+      }
+      return
+    }
+    const x = ((index + 0.5) / n) * 100
+    const y = 100 - toBottomPercent(Math.max(0, val))
+    current.push({ x, y })
+  })
+  if (current.length) segments.push(current)
+
+  const clampY = (y: number) => Math.max(0, Math.min(100, y))
+  const parts: string[] = []
+  for (const pts of segments) {
+    if (pts.length < 2) continue
+    parts.push(`M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`)
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const p0 = pts[Math.max(0, i - 1)]
+      const p1 = pts[i]
+      const p2 = pts[i + 1]
+      const p3 = pts[Math.min(pts.length - 1, i + 2)]
+      const cp1x = p1.x + (p2.x - p0.x) / 6
+      const cp1y = clampY(p1.y + (p2.y - p0.y) / 6)
+      const cp2x = p2.x - (p3.x - p1.x) / 6
+      const cp2y = clampY(p2.y - (p3.y - p1.y) / 6)
+      parts.push(
+        `C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`,
+      )
+    }
+  }
+  return parts.join(' ')
+})
+
 // 目标体重参考线（与折线同一纵轴刻度：设置的体重上下限）。折线/节点用的是距顶部百分比，这里要换成 CSS bottom 百分比
 const targetWeightLineBottom = computed(() => {
   const target = dietConfig.value.targetWeight
@@ -1068,6 +1127,13 @@ onMounted(async () => {
                 <div v-if="day.hasNegative" class="bar-fill-negative" :style="{ height: `${day.negativeHeight}%`, bottom: `${day.barHeight}%`, background: day.barColor, opacity: 0.5 }"></div>
               </div>
             </button>
+            <svg v-if="calorieMovingAvgPath" class="calorie-ma-line" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <path :d="calorieMovingAvgPath" />
+            </svg>
+            <div v-if="calorieMovingAvgPath" class="ma-legend">
+              <span class="ma-swatch"></span>
+              <span>30日均</span>
+            </div>
             <svg v-if="weightPolyline" class="weight-line" viewBox="0 0 100 100" preserveAspectRatio="none">
               <polyline :points="weightPolyline" />
             </svg>
@@ -1457,6 +1523,47 @@ onMounted(async () => {
   right: 0;
   border-radius: 0.2rem 0.2rem 0 0;
   z-index: 2;
+}
+
+.calorie-ma-line {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+
+  path {
+    fill: none;
+    stroke: #409eff;
+    stroke-width: 1.75px;
+    opacity: 0.9;
+    vector-effect: non-scaling-stroke;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+}
+
+.ma-legend {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-secondary);
+  pointer-events: none;
+  z-index: 5;
+
+  .ma-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 2px;
+    border-radius: 1px;
+    background: #409eff;
+  }
 }
 
 .weight-line {

@@ -81,6 +81,7 @@ type DietSummaryDay = {
   totalCalories: number;
   totalNegativeCalories: number;
   recordCount: number;
+  movingAvgCalories: number | null;
 };
 
 export interface DietWeightDocument extends Document {
@@ -143,16 +144,39 @@ export class DietService {
   }
 
   private buildDays(start: Date, end: Date, stats: Map<string, DietDailyStatItem>) {
+    const todayKey = this.toDayKey(new Date());
     const days: DietSummaryDay[] = [];
     for (let current = new Date(start); current < end; current.setDate(current.getDate() + 1)) {
       const dayKey = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}-${String(current.getDate()).padStart(2, '0')}`;
       const stat = stats.get(dayKey);
+
+      let movingAvgCalories: number | null = null;
+      if (dayKey <= todayKey) {
+        let sum = 0;
+        let count = 0;
+        const cursor = new Date(current);
+        cursor.setDate(cursor.getDate() - 29);
+        for (let i = 0; i < 30; i += 1) {
+          const k = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+          const s = stats.get(k);
+          if (s && ((s.total_calories || 0) !== 0 || (s.total_negative_calories || 0) !== 0 || (s.record_count || 0) > 0)) {
+            sum += (s.total_calories || 0) - (s.total_negative_calories || 0);
+            count += 1;
+          }
+          cursor.setDate(cursor.getDate() + 1);
+        }
+        if (count > 0) {
+          movingAvgCalories = Math.round((sum / count) * 10) / 10;
+        }
+      }
+
       days.push({
         dayKey,
         label: `${current.getMonth() + 1}/${current.getDate()}`,
         totalCalories: stat?.total_calories || 0,
         totalNegativeCalories: stat?.total_negative_calories || 0,
         recordCount: stat?.record_count || 0,
+        movingAvgCalories,
       });
     }
     return days;
@@ -233,13 +257,16 @@ export class DietService {
       const { month: monthKey, start, end } = range;
       const dayKeyStart = this.toDayKey(start);
       const dayKeyEnd = this.toDayKey(end);
-      const [records, dailyStats, latestRecords, weightsInWindow, weightBefore, weightAfter] = await Promise.all([
+      const maStart = new Date(start);
+      maStart.setDate(maStart.getDate() - 29);
+      const maDayKeyStart = this.toDayKey(maStart);
+      const [records, allStatsForWindow, latestRecords, weightsInWindow, weightBefore, weightAfter] = await Promise.all([
         this.recordModel
           .find({ recorded_time: { $gte: start, $lt: end } })
           .sort({ recorded_time: -1, created_time: -1 })
           .exec(),
         this.dailyStatModel
-          .find({ day_key: { $gte: dayKeyStart, $lt: dayKeyEnd } })
+          .find({ day_key: { $gte: maDayKeyStart, $lt: dayKeyEnd } })
           .sort({ day_key: 1 })
           .exec(),
         // 最近 10 个去重食物，不再全量下发全部食物列表
@@ -267,7 +294,8 @@ export class DietService {
 
       const recentFoods = latestRecords.map(({ record: r }) => this.mapFoodEntry(r));
 
-      const statsMap = new Map(dailyStats.map((item) => [item.day_key, item]));
+      const statsMap = new Map(allStatsForWindow.map((item) => [item.day_key, item]));
+      const dailyStats = allStatsForWindow.filter((item) => item.day_key >= dayKeyStart);
       return {
         config,
         weights,
