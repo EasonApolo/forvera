@@ -497,10 +497,14 @@ export class AgyProvider {
 
       if (evt?.event === 'step_update') {
         reportConversationId(evt?.step_update?.conversation_id);
-        const delta = evt?.step_update?.text_delta;
-        if (typeof delta === 'string' && delta.length > 0 && evt?.step_update?.step_type === 'agent_response') {
-          emittedText = true;
-          push({ text: delta });
+        // 有 json-schema 时，以 result.structured_output 为唯一可信输出，
+        // 避免模型 step_update 里的 Markdown / ```json 围栏覆盖严格 JSON。
+        if (!options.schema) {
+          const delta = evt?.step_update?.text_delta;
+          if (typeof delta === 'string' && delta.length > 0 && evt?.step_update?.step_type === 'agent_response') {
+            emittedText = true;
+            push({ text: delta });
+          }
         }
         return;
       }
@@ -514,6 +518,16 @@ export class AgyProvider {
               ? res.error
               : res.error?.message || res.status || 'agy execution failed';
           push({ error: String(msg), errorType: classifyAiError(msg) });
+          return;
+        }
+        if (options.schema && res.structured_output !== undefined && res.structured_output !== null) {
+          emittedText = true;
+          push({
+            text:
+              typeof res.structured_output === 'string'
+                ? res.structured_output
+                : JSON.stringify(res.structured_output),
+          });
           return;
         }
         if (!emittedText) {
@@ -649,7 +663,7 @@ export class AgyProvider {
 
     return new Promise((resolve) => {
       let stderr = '';
-      const child = spawn(bin, ['conversations', 'clean', id, '--yes'], {
+      const child = spawn(bin, ['conversations', 'clean', '--yes', id], {
         env,
         stdio: ['ignore', 'ignore', 'pipe'],
       });

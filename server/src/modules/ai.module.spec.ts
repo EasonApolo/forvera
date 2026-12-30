@@ -433,7 +433,7 @@ describe('AgyProvider helpers', () => {
     ).toEqual({ error: 'ETIMEDOUT', errorType: 'network' });
   });
 
-  it('streams text_delta from stream-json and passes 7890 proxy env vars', async () => {
+  it('uses result.structured_output when schema is set and ignores markdown step_update deltas', async () => {
     const childProcess = require('child_process');
     const mockStdout = new EventEmitter();
     const mockStderr = new EventEmitter();
@@ -451,11 +451,7 @@ describe('AgyProvider helpers', () => {
               JSON.stringify({ event: 'init', conversation_id: 'c1' }),
               JSON.stringify({
                 event: 'step_update',
-                step_update: { step_type: 'agent_response', text_delta: '{"ok":' },
-              }),
-              JSON.stringify({
-                event: 'step_update',
-                step_update: { step_type: 'agent_response', text_delta: 'true}' },
+                step_update: { step_type: 'agent_response', text_delta: '### 基本信息\n- word: cat' },
               }),
               JSON.stringify({
                 event: 'result',
@@ -480,7 +476,7 @@ describe('AgyProvider helpers', () => {
       })) {
         chunks.push(chunk);
       }
-      expect(chunks).toEqual([{ text: '{"ok":' }, { text: 'true}' }, { done: true }]);
+      expect(chunks).toEqual([{ text: '{"ok":true}' }, { done: true }]);
       expect(onConversationId).toHaveBeenCalledWith('c1');
       const [, args, spawnOpts] = spawnSpy.mock.calls[0] as [
         string,

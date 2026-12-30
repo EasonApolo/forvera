@@ -41,6 +41,7 @@ const cardMap: PlaygroundCard[] = [
       { key: 'diet', type: 'route', title: '🍽Diet', content: 'diet' },
       { key: 'stock', type: 'route', title: '📈我来画K线', content: 'stock' },
       { key: 'requirements', type: 'route', title: '🧩需求拆解', content: 'requirements' },
+      { key: 'arrived', type: 'route', title: '🚗滴滴打车', content: 'arrived' },
     ],
   },
   { key: 'game', type: 'route', title: '🎮Games', content: 'game' },
@@ -64,6 +65,27 @@ const cardMap: PlaygroundCard[] = [
     ],
   },
 ]
+
+const PLAYGROUND_SORT_CACHE_KEY = 'playgroundSort'
+
+const readCachedSortOrder = (): string[] | undefined => {
+  try {
+    const raw = localStorage.getItem(PLAYGROUND_SORT_CACHE_KEY)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const writeCachedSortOrder = (order: string[]) => {
+  try {
+    localStorage.setItem(PLAYGROUND_SORT_CACHE_KEY, JSON.stringify(order))
+  } catch {
+    // 忽略隐私模式等存储异常
+  }
+}
 
 const cardOrder = ref<string[]>([...defaultCardOrder])
 
@@ -105,6 +127,7 @@ const normalizeSortOrder = (saved?: string[]) => {
 }
 
 const persistPlaygroundSort = async () => {
+  writeCachedSortOrder(cardOrder.value)
   if (!userStore.isLogin) return
   await userStore.updateSettings({ playgroundSort: cardOrder.value })
 }
@@ -124,15 +147,19 @@ const onClickCard = (card: PlaygroundCard) => {
   }
 }
 
+cardOrder.value = normalizeSortOrder(readCachedSortOrder())
+
 watch(
   () => userStore.userInfo.settings?.playgroundSort,
   savedOrder => {
+    if (!Array.isArray(savedOrder)) return
     const normalized = normalizeSortOrder(savedOrder)
+    writeCachedSortOrder(normalized)
     if (!sameArray(cardOrder.value, normalized)) {
       cardOrder.value = normalized
     }
 
-    if (userStore.isLogin && Array.isArray(savedOrder) && !sameArray(savedOrder, normalized)) {
+    if (userStore.isLogin && !sameArray(savedOrder, normalized)) {
       void userStore.updateSettings({ playgroundSort: normalized })
     }
   },

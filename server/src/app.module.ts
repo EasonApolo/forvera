@@ -22,6 +22,7 @@ import { RequirementsModule } from './modules/requirements.module';
 import { DietModule } from './modules/diet.module';
 import { MarketModule } from './modules/market.module';
 import { DictionaryModule } from './modules/dictionary.module';
+import { ArrivedModule } from './modules/arrived.module';
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { DictionaryModule } from './modules/dictionary.module';
     DietModule,
     MarketModule,
     DictionaryModule,
+    ArrivedModule,
     ServeStaticModule.forRoot({
       rootPath: staticPath,
       serveStaticOptions: {

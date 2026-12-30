@@ -28,6 +28,7 @@ import StockVue from './views/Playground/Stock.vue'
 import UserManageVue from './views/UserManage.vue'
 import BackupManageVue from './views/BackupManage.vue'
 import DictionaryVue from './views/Playground/Dictionary.vue'
+import ArrivedVue from './views/Playground/Arrived.vue'
 
 const routerOptions = {
   history: createWebHistory(),
@@ -101,6 +102,7 @@ const routerOptions = {
     { path: '/game/:id/:userId', component: GameVue, name: 'gameRoomWithUser' },
     { path: '/dictionary', component: DictionaryVue, name: 'dictionary' },
     { path: '/dictionary/:word', component: DictionaryVue, name: 'dictionaryWord' },
+    { path: '/arrived', component: ArrivedVue, name: 'arrived' },
   ],
 }
 
